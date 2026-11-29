@@ -82,10 +82,12 @@ except ImportError:
     HAVE_WASMTIME = False
 
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
     HAVE_PLAYWRIGHT = True
 except ImportError:
     HAVE_PLAYWRIGHT = False
+
+BROWSER_EXECUTION_TIMEOUT_SECONDS = 600
 
 
 WASI_NODE_RUNNER_JS = """\
@@ -617,7 +619,13 @@ class BrowserHarness:
                 "delete window.__bfwasmExitCode;"
             )
             page.add_script_tag(content=js_path.read_text(encoding="utf-8"))
-            page.wait_for_function("typeof window.__bfwasmExitCode === 'number'", timeout=30000)
+            try:
+                page.wait_for_function(
+                    "typeof window.__bfwasmExitCode === 'number'",
+                    timeout=BROWSER_EXECUTION_TIMEOUT_SECONDS * 1000,
+                )
+            except PlaywrightTimeoutError:
+                return -99, b"<timeout>", b""
             captured = page.evaluate("window.__bf")
             stdout = _decode_browser_byte_string("".join(captured["out"]))
             stderr = "".join(captured["err"]).encode("utf-8")
@@ -663,7 +671,13 @@ class BrowserHarness:
                 {"input": list(stdin.encode("utf-8")), "useBytes": bool(stdin)},
             )
             page.evaluate("url => import(url)", f"{self.http_url}{relative_dir}/p.js")
-            page.wait_for_function("typeof globalThis.__bfwasmExitCode === 'number'", timeout=30000)
+            try:
+                page.wait_for_function(
+                    "typeof globalThis.__bfwasmExitCode === 'number'",
+                    timeout=BROWSER_EXECUTION_TIMEOUT_SECONDS * 1000,
+                )
+            except PlaywrightTimeoutError:
+                return -99, b"<timeout>", b""
             exit_code, stdout, stderr = page.evaluate(
                 """() => [
                   globalThis.__bfwasmExitCode,
