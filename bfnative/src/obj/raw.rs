@@ -80,7 +80,7 @@ mod tests {
             2,
             "putchar + grow_tape indirect calls expected"
         );
-        assert!(!bytes.windows(2).any(|w| w == &[0x0F, 0x05]), "no syscalls");
+        assert!(!bytes.windows(2).any(|w| w == [0x0F, 0x05]), "no syscalls");
     }
 
     #[test]
@@ -94,8 +94,8 @@ mod tests {
             }),
             "raw-x86_64",
         );
-        assert!(!bytes.windows(2).any(|w| w == &[0xFF, 0xD0]));
-        assert!(!bytes.windows(1).any(|w| w == &[0xE8]), "no call rel32");
+        assert!(!bytes.windows(2).any(|w| w == [0xFF, 0xD0]));
+        assert!(!bytes.windows(1).any(|w| w == [0xE8]), "no call rel32");
     }
 
     #[test]
@@ -118,7 +118,7 @@ mod tests {
             "movabs rax, {addr:#x} missing"
         );
         assert!(
-            bytes.windows(2).any(|w| w == &[0x88, 0x00]),
+            bytes.windows(2).any(|w| w == [0x88, 0x00]),
             "mov [rax], al missing"
         );
     }
@@ -133,7 +133,7 @@ mod tests {
             }),
             "raw-x86_64",
         );
-        assert!(bytes.windows(2).any(|w| w == &[0x0F, 0x0B]), "ud2 missing");
+        assert!(bytes.windows(2).any(|w| w == [0x0F, 0x0B]), "ud2 missing");
     }
 
     #[test]
@@ -149,7 +149,7 @@ mod tests {
             "raw-x86_64",
         );
         assert!(bytes.contains(&0xC3), "ret missing");
-        assert!(!bytes.windows(2).any(|w| w == &[0x0F, 0x0B]), "ud2 present");
+        assert!(!bytes.windows(2).any(|w| w == [0x0F, 0x0B]), "ud2 present");
     }
 
     #[test]
@@ -162,18 +162,16 @@ mod tests {
             }),
         ] {
             let target = Target::from_name("raw-aarch64").unwrap();
-            let mut module = codegen::emit(
+            let module = codegen::emit(
                 &[Op::Output, Op::Input, Op::MoveRight(3)],
                 target,
                 Some(mode),
             );
-            let (bytes, _) = build(&mut module, target.arch);
-            // Code occupies the first module.code.len() bytes, all words.
+            // Every AArch64 code region is a whole number of instructions.
             assert!(
                 module.code.len().is_multiple_of(4),
                 "aarch64 code must be a whole number of instructions"
             );
-            assert_eq!(bytes.len() % 1, 0);
         }
     }
 
