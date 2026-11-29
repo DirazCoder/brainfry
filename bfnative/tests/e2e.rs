@@ -618,6 +618,26 @@ fn emit_asm_writes_to_a_default_lst_next_to_the_source() {
 }
 
 #[test]
+fn emit_asm_lists_zero_byte_freestanding_output() {
+    let dir = std::env::temp_dir().join("bfnative-e2e-lst-freestanding-noop");
+    fs::create_dir_all(&dir).expect("creating temp dir");
+    let source_path = write_source(&dir, ".");
+    let (status, stdout, stderr) = run_cli(
+        "lst-freestanding-noop",
+        &[
+            "--emit-asm".as_ref(),
+            "--target".as_ref(),
+            "raw-x86_64".as_ref(),
+            "--freestanding".as_ref(),
+            source_path.as_os_str(),
+        ],
+    );
+    assert!(status.success(), "stdout: {stdout}; stderr: {stderr}");
+    let text = fs::read_to_string(dir.join("program.lst")).expect("reading listing");
+    assert!(text.contains("Output: freestanding no-op"), "{text}");
+}
+
+#[test]
 fn emit_asm_write_failure_is_clean() {
     let dir = std::env::temp_dir().join("bfnative-e2e-lst-write-fail");
     fs::create_dir_all(&dir).expect("creating temp dir");
@@ -872,19 +892,24 @@ fn invalid_mmio_address_is_rejected() {
     let dir = std::env::temp_dir().join("bfnative-e2e-mmio-invalid");
     fs::create_dir_all(&dir).expect("creating temp dir");
     let source_path = write_source(&dir, "+.");
-    let (status, _, stderr) = run_cli(
-        "mmio-invalid",
-        &[
-            "--target".as_ref(),
-            "raw-x86_64".as_ref(),
-            "--freestanding".as_ref(),
-            "--mmio-out".as_ref(),
-            "zzzz".as_ref(),
-            source_path.as_os_str(),
-        ],
-    );
-    assert_eq!(status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("invalid --mmio-out address"), "{stderr}");
+    for address in ["zzzz", "0x"] {
+        let (status, _, stderr) = run_cli(
+            "mmio-invalid",
+            &[
+                "--target".as_ref(),
+                "raw-x86_64".as_ref(),
+                "--freestanding".as_ref(),
+                "--mmio-out".as_ref(),
+                address.as_ref(),
+                source_path.as_os_str(),
+            ],
+        );
+        assert_eq!(status.code(), Some(1), "{address}: {stderr}");
+        assert!(
+            stderr.contains("invalid --mmio-out address"),
+            "{address}: {stderr}"
+        );
+    }
 }
 
 #[test]
