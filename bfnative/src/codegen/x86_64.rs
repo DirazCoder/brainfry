@@ -1036,9 +1036,11 @@ fn emit_output_freestanding(e: &mut Emitter, io: crate::codegen::FreestandingIo)
             e.span(format!(
                 "Output: freestanding MMIO store to {addr:#x} (volatile byte)"
             ));
-            mov_r64_imm64(e, RAX, addr);
+            // The address can't live in rax: movzx_al_cell writes eax, which
+            // clobbered it and sent the store to the byte's value instead.
+            mov_r64_imm64(e, RCX, addr);
             movzx_al_cell(e); // al = *cell
-            store_al_rax_ptr(e); // mov [rax], al
+            store_al_rcx_ptr(e); // mov [rcx], al
         }
     }
 }
@@ -1587,17 +1589,17 @@ fn mov_r64_r64(e: &mut Emitter, dst: u8, src: u8) {
     mov64(e, dst, src);
 }
 
-/// `mov rax, imm64` — 48 B8 id (10-byte instruction; used for MMIO
-/// addresses, which are 64-bit and arbitrary).
+/// `mov r64, imm64` for the low eight registers — 48 B8+r io (10-byte
+/// instruction; used for MMIO addresses, which are 64-bit and arbitrary).
 fn mov_r64_imm64(e: &mut Emitter, dst: u8, imm: u64) {
-    debug_assert_eq!(dst, RAX, "raw MMIO materialization only needs rax");
-    e.bytes(&[0x48, 0xB8]);
+    debug_assert!(dst < 8, "only rax..rdi encode without a REX.B bit");
+    e.bytes(&[0x48, 0xB8 + dst]);
     e.bytes(&imm.to_le_bytes());
 }
 
-/// `mov [rax], al` — 88 00. The volatile MMIO byte store.
-fn store_al_rax_ptr(e: &mut Emitter) {
-    e.bytes(&[0x88, 0x00]);
+/// `mov [rcx], al` — 88 01. The volatile MMIO byte store.
+fn store_al_rcx_ptr(e: &mut Emitter) {
+    e.bytes(&[0x88, 0x01]);
 }
 
 /// `call rax` — FF D0. The vtable call through a loaded function pointer.

@@ -769,6 +769,12 @@ class BrowserHarness:
         self.http_root.cleanup()
 
 
+# Above this, one giant main() makes cc -O1/-O2 effectively never finish
+# (examples/asciiart/text.bf: 13 MB of C, -O0 takes ~30s, -O1 over 200s).
+# Correctness is all this lane checks, so compile such files unoptimized.
+HUGE_C_BYTES = 4 * 1024 * 1024
+
+
 def run_c(
     bf2c: Path, cc_info: tuple[str, tuple[str, ...]], source: str, stdin: str
 ) -> tuple[int, bytes, bytes]:
@@ -782,16 +788,23 @@ def run_c(
         c = subprocess.run([str(bf2c), str(src), "-o", str(c_path)], capture_output=True, check=False)
         if c.returncode != 0:
             return c.returncode, c.stdout, c.stderr
+        huge = c_path.stat().st_size > HUGE_C_BYTES
         if cc_info[0] == "msvc":
+            msvc_opt = "/Od" if huge else "/O2"
             compiler = cc_info[1]
             if compiler[0] == "direct":
-                cmd = [compiler[1], "/nologo", "/O2", f"/Fo{obj}", f"/Fe{exe}", str(c_path)]
+                cmd = [compiler[1], "/nologo", msvc_opt, f"/Fo{obj}", f"/Fe{exe}", str(c_path)]
             else:
-                command = f'cl /nologo /O2 /Fo"{obj}" /Fe"{exe}" "{c_path}"'
+                command = f'cl /nologo {msvc_opt} /Fo"{obj}" /Fe"{exe}" "{c_path}"'
                 cmd = _msvc_batch_command(Path(compiler[1]), compiler[2], command, td / "compile-msvc.cmd")
         else:
-            cmd = [cc_info[1][0], "-O2", "-o", str(exe), str(c_path)]
-        k = subprocess.run(cmd, capture_output=True, timeout=600, check=False)
+            cmd = [cc_info[1][0], "-O0" if huge else "-O2", "-o", str(exe), str(c_path)]
+        try:
+            k = subprocess.run(cmd, capture_output=True, timeout=600, check=False)
+        except subprocess.TimeoutExpired:
+            # Same shape run_cmd reports, so this example fails instead of
+            # the whole run dying with a traceback.
+            return -99, b"<timeout>", b""
         if k.returncode != 0:
             return k.returncode, k.stdout, k.stderr
         ensure_executable(exe)
@@ -1079,7 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
     # lane unless --require-all, matching how optional runtimes behave.
     binrun_path = release / f"binrun{EXE}"
     raw_bin_tools = None
-    if binrun_path.is_file() and platform.machine() in ("x86_64", "AMD64", "aarch64", "arm64"):
+    if binrun_path.is_file() and platform.machine().lower() in ("x86_64", "amd64", "aarch64", "arm64"):
         raw_bin_tools = binrun_path
     elif args.require_all and not args.only_node:
         print("missing binrun or a supported host arch for the raw .bin lane", file=sys.stderr)

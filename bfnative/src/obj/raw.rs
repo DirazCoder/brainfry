@@ -100,8 +100,10 @@ mod tests {
 
     #[test]
     fn freestanding_mmio_stores_the_cell_byte() {
-        // With --mmio-out the Output op materializes the 64-bit address
-        // (48 B8 <imm64>) and stores AL through it (88 00).
+        // The address register must survive the cell load. An earlier
+        // version kept the address in rax and then did `movzx eax, [r12]`,
+        // so the store went to the byte's value. Check the whole sequence
+        // in order, not just its pieces.
         let addr = 0xDEAD_BEEF_0000u64;
         let bytes = raw_module(
             &[Op::Output],
@@ -111,15 +113,13 @@ mod tests {
             }),
             "raw-x86_64",
         );
-        let mut needle = vec![0x48, 0xB8];
+        // movabs rcx, addr ; movzx eax, byte [r12] ; mov [rcx], al
+        let mut needle = vec![0x48, 0xB9];
         needle.extend_from_slice(&addr.to_le_bytes());
+        needle.extend_from_slice(&[0x41, 0x0F, 0xB6, 0x04, 0x24, 0x88, 0x01]);
         assert!(
-            bytes.windows(10).any(|w| w == needle.as_slice()),
-            "movabs rax, {addr:#x} missing"
-        );
-        assert!(
-            bytes.windows(2).any(|w| w == [0x88, 0x00]),
-            "mov [rax], al missing"
+            bytes.windows(needle.len()).any(|w| w == needle.as_slice()),
+            "MMIO store sequence missing or reordered: {bytes:02x?}"
         );
     }
 

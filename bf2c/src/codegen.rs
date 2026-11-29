@@ -278,9 +278,15 @@ const FOOTER: &str = r#"
 }
 "#;
 
+/// Indentation stops growing at this loop depth. Every line is indented
+/// by its nesting depth, so output size is quadratic in depth: a 200 KB
+/// program nested 259 loops deep produced 126 MB of C, 120 MB of it
+/// leading spaces, and the host `cc` never finished compiling it.
+const MAX_INDENT_DEPTH: usize = 8;
+
 /// Emits `ops[start..end)` at `depth` levels of indentation (4 spaces in
-/// C style), recursing into loop bodies. Same walk as `bfjs`'s
-/// `emit_block`.
+/// C style, capped at `MAX_INDENT_DEPTH`), recursing into loop bodies.
+/// Same walk as `bfjs`'s `emit_block`.
 fn emit_block(
     out: &mut String,
     ops: &[Op],
@@ -289,7 +295,7 @@ fn emit_block(
     end: usize,
     depth: usize,
 ) {
-    let pad = "    ".repeat(depth);
+    let pad = "    ".repeat(depth.min(MAX_INDENT_DEPTH));
     let mut i = start;
     while i < end {
         match &ops[i] {
@@ -471,6 +477,29 @@ mod tests {
     fn compiled(source: &str) -> String {
         let ops = optimize::optimize(parser::parse(source).unwrap());
         compile(&ops, "test.bf")
+    }
+
+    #[test]
+    fn indentation_stops_growing_with_loop_depth() {
+        // Each level sets the next cell to 1 before opening a loop on it;
+        // a loop on a cell the optimizer knows is zero would be deleted
+        // as dead code and take the whole nest with it.
+        let source = format!("+{}{}", "[>+".repeat(300), "<-]".repeat(300));
+        let c = compiled(&source);
+        let widest = c
+            .lines()
+            .map(|l| l.len() - l.trim_start().len())
+            .max()
+            .unwrap_or(0);
+        // A little past the cap: guard lines add one extra level of their own.
+        assert!(
+            widest <= 4 * (MAX_INDENT_DEPTH + 2),
+            "widest indent {widest}"
+        );
+        // The nest has to survive the optimizer well past the cap, or the
+        // width check above proves nothing.
+        let loops = c.matches("while (*p != 0) {").count();
+        assert!(loops > 2 * MAX_INDENT_DEPTH, "only {loops} loops survived");
     }
 
     #[test]
