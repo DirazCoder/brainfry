@@ -109,6 +109,7 @@ const OP_BR_IF: u8 = 0x0d;
 const OP_CALL: u8 = 0x10;
 const OP_END: u8 = 0x0b;
 const OP_LOCAL_GET: u8 = 0x20;
+const OP_LOCAL_SET: u8 = 0x21;
 const OP_LOCAL_TEE: u8 = 0x22;
 const OP_I32_LOAD8_U: u8 = 0x2d;
 const OP_I32_STORE: u8 = 0x36;
@@ -141,9 +142,16 @@ const WASI_PROC_EXIT: u32 = 2;
 const FN_START: u32 = 3;
 const FN_UNDERFLOW: u32 = 4;
 const FN_TAPE_LIMIT: u32 = 5;
+const FN_HELPER_START: u32 = 6;
+
+/// Keep generated functions comfortably below engine-specific body limits.
+/// A helper preserves the tape pointer as an i32 parameter and result, so
+/// splitting a straight-line block does not change program state.
+const MAX_OPS_PER_FUNCTION: usize = 64;
 
 /// Type-section slot for `(i32) -> ()`, which is `proc_exit`'s signature.
 const TYPE_EXIT: u32 = 2;
+const TYPE_HELPER: u32 = 3;
 
 /// Exactly what bfrun and bfnative print when the pointer walks left of
 /// cell 0; the differential harness compares stderr byte for byte.
@@ -171,13 +179,15 @@ fn move_delta(magnitude: u32) -> i32 {
 
 /// Compiles an optimized op list to a complete `.wasm` module: WASI
 /// `fd_write`/`fd_read` imports for I/O, one page-granular linear memory
-/// for the tape, a `_start` function containing the whole program, and a
-/// `memory` export so a host embedding this outside a WASI runtime (a
-/// browser, say) can still read the tape back out after the run.
+/// for the tape, a `_start` entry point, and a `memory` export so a host
+/// embedding this outside a WASI runtime (a browser, say) can still read
+/// the tape back out after the run. Large blocks are emitted into bounded
+/// helper functions to fit engine limits.
 pub fn compile(ops: &[Op]) -> Vec<u8> {
     let loops = match_loops(ops);
     let mut body = Body::new();
-    body.emit_block(ops, &loops, 0, ops.len());
+    let mut helpers = Vec::new();
+    body.emit_block(ops, &loops, 0, ops.len(), &mut helpers);
     body.finish();
 
     let mut module = Vec::new();
@@ -186,7 +196,11 @@ pub fn compile(ops: &[Op]) -> Vec<u8> {
 
     section(&mut module, SECTION_TYPE, &type_section());
     section(&mut module, SECTION_IMPORT, &import_section());
-    section(&mut module, SECTION_FUNCTION, &function_section());
+    section(
+        &mut module,
+        SECTION_FUNCTION,
+        &function_section(helpers.len()),
+    );
     section(&mut module, SECTION_MEMORY, &memory_section());
     section(&mut module, SECTION_EXPORT, &export_section());
     section(
@@ -196,6 +210,7 @@ pub fn compile(ops: &[Op]) -> Vec<u8> {
             &body.code,
             &underflow_function_body(),
             &tape_limit_function_body(),
+            &helpers,
         ),
     );
     section(&mut module, SECTION_DATA, &data_section());
@@ -203,14 +218,12 @@ pub fn compile(ops: &[Op]) -> Vec<u8> {
     module
 }
 
-/// Three function types: `(i32, i32, i32, i32) -> i32` for the WASI imports
-/// (every `fd_write`/`fd_read` signature, regardless of how many args a
-/// given call site actually varies), and `() -> ()` for `_start`, the
-/// signature the WASI convention requires for the entry point, and
-/// `(i32) -> ()` for `proc_exit`.
+/// Four function types: `(i32, i32, i32, i32) -> i32` for the WASI I/O
+/// imports, `() -> ()` for `_start` and runtime error helpers,
+/// `(i32) -> ()` for `proc_exit`, and `(i32) -> i32` for code chunks.
 fn type_section() -> Vec<u8> {
     let mut out = Vec::new();
-    uleb(&mut out, 3);
+    uleb(&mut out, 4);
 
     out.push(TYPE_FUNC);
     uleb(&mut out, 4);
@@ -226,6 +239,12 @@ fn type_section() -> Vec<u8> {
     uleb(&mut out, 1);
     out.push(VALTYPE_I32);
     uleb(&mut out, 0);
+
+    out.push(TYPE_FUNC);
+    uleb(&mut out, 1);
+    out.push(VALTYPE_I32);
+    uleb(&mut out, 1);
+    out.push(VALTYPE_I32);
 
     out
 }
@@ -246,14 +265,17 @@ fn import_func(out: &mut Vec<u8>, module: &str, name: &str, type_index: u32) {
     uleb(out, type_index as u64);
 }
 
-/// Three locally-defined functions, `_start` and the two runtime error
-/// helpers, all `() -> ()` (type index 1).
-fn function_section() -> Vec<u8> {
+/// `_start` and the two runtime error helpers are `() -> ()`; code chunks
+/// use `(i32) -> i32` to carry the current tape pointer across calls.
+fn function_section(helper_count: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    uleb(&mut out, 3);
+    uleb(&mut out, (3 + helper_count) as u64);
     uleb(&mut out, 1);
     uleb(&mut out, 1);
     uleb(&mut out, 1);
+    for _ in 0..helper_count {
+        uleb(&mut out, TYPE_HELPER as u64);
+    }
     out
 }
 
@@ -289,10 +311,18 @@ fn export_entry(out: &mut Vec<u8>, name: &str, kind: u8, index: u32) {
     uleb(out, index as u64);
 }
 
-fn code_section(start_body: &[u8], underflow_body: &[u8], tape_limit_body: &[u8]) -> Vec<u8> {
+fn code_section(
+    start_body: &[u8],
+    underflow_body: &[u8],
+    tape_limit_body: &[u8],
+    helpers: &[Vec<u8>],
+) -> Vec<u8> {
     let mut out = Vec::new();
-    uleb(&mut out, 3);
-    for body in [start_body, underflow_body, tape_limit_body] {
+    uleb(&mut out, (3 + helpers.len()) as u64);
+    for body in [start_body, underflow_body, tape_limit_body]
+        .into_iter()
+        .chain(helpers.iter().map(Vec::as_slice))
+    {
         uleb(&mut out, body.len() as u64);
         out.extend_from_slice(body);
     }
@@ -409,6 +439,14 @@ impl Body {
         Body { code }
     }
 
+    fn new_helper() -> Self {
+        let mut code = Vec::new();
+        uleb(&mut code, 1);
+        uleb(&mut code, 2);
+        code.push(VALTYPE_I32);
+        Body { code }
+    }
+
     /// Closes the function body with the implicit `end` every wasm
     /// function needs, whether or not the source program's own brackets
     /// already balanced back to zero nesting.
@@ -421,7 +459,62 @@ impl Body {
     /// `loops`. `start`/`end` bound a single straight-line run with no
     /// bracket that isn't fully contained in it, which is exactly what
     /// `match_loops` guarantees for a well-nested program.
-    fn emit_block(&mut self, ops: &[Op], loops: &[LoopSpan], start: usize, end: usize) {
+    fn emit_block(
+        &mut self,
+        ops: &[Op],
+        loops: &[LoopSpan],
+        start: usize,
+        end: usize,
+        helpers: &mut Vec<Vec<u8>>,
+    ) {
+        let mut ranges = Vec::new();
+        let mut i = start;
+        while i < end {
+            let next = match &ops[i] {
+                Op::JumpIfZero { .. } => {
+                    loops
+                        .iter()
+                        .find(|span| span.open == i)
+                        .expect("match_loops covers every JumpIfZero")
+                        .close
+                        + 1
+                }
+                _ => i + 1,
+            };
+            ranges.push((i, next));
+            i = next;
+        }
+
+        if ranges.len() > MAX_OPS_PER_FUNCTION {
+            for chunk in ranges.chunks(MAX_OPS_PER_FUNCTION) {
+                let mut helper = Body::new_helper();
+                helper.emit_range(ops, loops, chunk[0].0, chunk[chunk.len() - 1].1, helpers);
+                helper.code.push(OP_LOCAL_GET);
+                uleb(&mut helper.code, 0);
+                helper.finish();
+
+                let function_index = FN_HELPER_START + helpers.len() as u32;
+                helpers.push(helper.code);
+                self.code.push(OP_LOCAL_GET);
+                uleb(&mut self.code, 0);
+                self.code.push(OP_CALL);
+                uleb(&mut self.code, function_index as u64);
+                self.code.push(OP_LOCAL_SET);
+                uleb(&mut self.code, 0);
+            }
+        } else {
+            self.emit_range(ops, loops, start, end, helpers);
+        }
+    }
+
+    fn emit_range(
+        &mut self,
+        ops: &[Op],
+        loops: &[LoopSpan],
+        start: usize,
+        end: usize,
+        helpers: &mut Vec<Vec<u8>>,
+    ) {
         let mut i = start;
         while i < end {
             match &ops[i] {
@@ -430,7 +523,7 @@ impl Body {
                         .iter()
                         .find(|s| s.open == i)
                         .expect("match_loops covers every JumpIfZero");
-                    self.emit_loop(ops, loops, span.open + 1, span.close);
+                    self.emit_loop(ops, loops, span.open + 1, span.close, helpers);
                     i = span.close + 1;
                 }
                 Op::JumpIfNonZero { .. } => {
@@ -461,7 +554,14 @@ impl Body {
     /// (`$exit` at depth 1, `$body` at depth 0 from inside the loop) rather
     /// than one shared test, because they target different labels — trying
     /// to share them would mean the depths no longer line up.
-    fn emit_loop(&mut self, ops: &[Op], loops: &[LoopSpan], start: usize, end: usize) {
+    fn emit_loop(
+        &mut self,
+        ops: &[Op],
+        loops: &[LoopSpan],
+        start: usize,
+        end: usize,
+        helpers: &mut Vec<Vec<u8>>,
+    ) {
         self.code.push(OP_BLOCK);
         self.code.push(BLOCKTYPE_EMPTY);
         self.code.push(OP_LOOP);
@@ -472,7 +572,7 @@ impl Body {
         self.code.push(OP_BR_IF);
         uleb(&mut self.code, 1); // depth 1: the enclosing block ($exit) — branching there skips past its `end`
 
-        self.emit_block(ops, loops, start, end);
+        self.emit_block(ops, loops, start, end, helpers);
 
         self.load_cell();
         self.code.push(OP_BR_IF);
@@ -1005,7 +1105,7 @@ mod tests {
                     i += 1; // blocktype byte
                 }
                 OP_END => depth -= 1,
-                OP_BR_IF | OP_LOCAL_GET | OP_LOCAL_TEE | OP_CALL => {
+                OP_BR_IF | OP_LOCAL_GET | OP_LOCAL_SET | OP_LOCAL_TEE | OP_CALL => {
                     read_uleb(code, &mut i);
                 }
                 OP_I32_CONST => {
@@ -1099,7 +1199,7 @@ mod tests {
             let ops = bfc::optimize::optimize(bfc::parser::parse(source).unwrap());
             let loops = match_loops(&ops);
             let mut body = Body::new();
-            body.emit_block(&ops, &loops, 0, ops.len());
+            body.emit_block(&ops, &loops, 0, ops.len(), &mut Vec::new());
             body.finish();
             assert_eq!(
                 opens_close(&body.code),
@@ -1139,7 +1239,7 @@ mod tests {
         let loops = match_loops(&ops);
         assert_eq!(loops.len(), 1);
         let mut body = Body::new();
-        body.emit_block(&ops, &loops, 0, ops.len());
+        body.emit_block(&ops, &loops, 0, ops.len(), &mut Vec::new());
         body.finish();
         assert_eq!(
             opens_close(&body.code),
@@ -1159,7 +1259,7 @@ mod tests {
         let loops = match_loops(&ops);
         assert_eq!(loops.len(), 2);
         let mut body = Body::new();
-        body.emit_block(&ops, &loops, 0, ops.len());
+        body.emit_block(&ops, &loops, 0, ops.len(), &mut Vec::new());
         body.finish();
         assert_eq!(opens_close(&body.code), -1);
     }
@@ -1267,7 +1367,71 @@ mod tests {
         // the defensive statement of that invariant.
         let ops = [Op::JumpIfNonZero { target: 0 }];
         let mut body = Body::new();
-        body.emit_block(&ops, &[], 0, ops.len());
+        body.emit_block(&ops, &[], 0, ops.len(), &mut Vec::new());
+    }
+
+    #[test]
+    fn large_flat_blocks_are_split_into_bounded_functions() {
+        let ops = (0..MAX_OPS_PER_FUNCTION * 2 + 1)
+            .map(|index| {
+                if index % 2 == 0 {
+                    Op::Add(1)
+                } else {
+                    Op::MoveRight(1)
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let sizes = wasm_code_body_sizes(&compile(&ops));
+        assert!(sizes.len() > 3, "expected generated helper functions");
+        assert!(
+            sizes.iter().all(|size| *size < 1_000_000),
+            "a generated function exceeded the safe body size: {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn large_loop_bodies_are_split_without_breaking_loop_structure() {
+        let mut ops = Vec::with_capacity(MAX_OPS_PER_FUNCTION + 2);
+        ops.push(Op::JumpIfZero {
+            target: (MAX_OPS_PER_FUNCTION + 1) as u32,
+        });
+        ops.extend((0..MAX_OPS_PER_FUNCTION + 1).map(|_| Op::Output));
+        ops.push(Op::JumpIfNonZero { target: 0 });
+
+        let sizes = wasm_code_body_sizes(&compile(&ops));
+        assert!(sizes.len() > 3, "expected a helper inside the loop");
+        assert!(
+            sizes.iter().all(|size| *size < 1_000_000),
+            "a generated function exceeded the safe body size: {sizes:?}"
+        );
+    }
+
+    fn wasm_code_body_sizes(module: &[u8]) -> Vec<usize> {
+        let mut offset = 8;
+        while offset < module.len() {
+            let section_id = module[offset];
+            offset += 1;
+            let section_size = read_uleb(module, &mut offset) as usize;
+            if section_id == SECTION_CODE {
+                let body_count = read_uleb(module, &mut offset);
+                let mut sizes = Vec::with_capacity(body_count as usize);
+                for _ in 0..body_count {
+                    let body_size = read_uleb(module, &mut offset) as usize;
+                    sizes.push(body_size);
+                    offset += body_size;
+                }
+                return sizes;
+            }
+            offset += section_size;
+        }
+        panic!("module is missing its code section");
+    }
+
+    #[test]
+    #[should_panic(expected = "module is missing its code section")]
+    fn wasm_code_body_sizes_rejects_a_module_without_code() {
+        wasm_code_body_sizes(b"\0asm\x01\0\0\0");
     }
 
     #[test]

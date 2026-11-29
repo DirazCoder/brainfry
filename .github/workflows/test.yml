@@ -85,80 +85,8 @@ jobs:
             --target "${{ matrix.target }}" \
             --html --output-dir "$REPORT"
 
-      - name: cargo clippy
-        shell: bash
-        run: |
-          cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
-
-      - name: codesign bfjit for JIT entitlement (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          BIN="target/${{ matrix.target }}/release"
-          cat > /tmp/bfjit.entitlements <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-              <key>com.apple.security.cs.allow-jit</key>
-              <true/>
-          </dict>
-          </plist>
-          EOF
-          codesign --sign - --options runtime --entitlements /tmp/bfjit.entitlements --force "$BIN/bfjit"
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.x"
-
-      - name: install differential test runtimes
-        shell: bash
-        run: |
-          python3 -m pip install wasmtime playwright
-          python3 -m playwright install chromium firefox webkit
-          if [[ "${{ runner.os }}" == "Linux" ]]; then
-            python3 -m playwright install-deps chromium firefox webkit
-          fi
-
-      - name: stage native executables for the harness
-        shell: bash
-        run: |
-          # The harness uses target/release locally. Copy this matrix target's
-          # binaries there once so the Node-only lanes need no other builds.
-          EXE=""
-          [[ "${{ matrix.target }}" == *windows* ]] && EXE=".exe"
-          SRC="target/${{ matrix.target }}/release"
-          mkdir -p target/release
-          for bin in bfc bfrun bfnative bfinterp bfjit bfwasm bfjs bf2c bfdbg; do
-            cp "$SRC/$bin$EXE" "target/release/$bin$EXE"
-          done
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: differential test (Node.js 22)
-        shell: bash
-        run: python3 scripts/differential_test_all.py . --only-node --require-all
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: differential test (Node.js 24)
-        shell: bash
-        run: python3 scripts/differential_test_all.py . --only-node --require-all
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "26"
-
-      - name: full differential and browser test suite (Node.js 26)
-        shell: bash
-        run: python3 scripts/differential_test_all.py . --require-all --examples
-
-      # Runs after the other checks so a coverage gap doesn't hide their results.
-      # A script because cargo-llvm-cov has no --fail-under-branches.
+      # Runs before the long differential suite so a coverage gap doesn't
+      # waste time on checks whose results won't change the outcome.
       - name: require 100% coverage
         shell: bash
         run: |
@@ -208,6 +136,78 @@ jobs:
                   elif "^0" in line:
                       print(f"::warning::{current_file}: region never ran after: {last_line.strip() if last_line else '?'}")
           EOF
+
+      - name: cargo clippy
+        shell: bash
+        run: |
+          cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+
+      - name: codesign bfjit for JIT entitlement (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release"
+          cat > /tmp/bfjit.entitlements <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>com.apple.security.cs.allow-jit</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --sign - --options runtime --entitlements /tmp/bfjit.entitlements --force "$BIN/bfjit"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+
+      - name: install differential test runtimes
+        shell: bash
+        run: |
+          python3 -m pip install wasmtime playwright
+          python3 -m playwright install chromium firefox webkit
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            python3 -m playwright install-deps chromium firefox webkit
+          fi
+
+      - name: stage native executables for the harness
+        shell: bash
+        run: |
+          # The harness uses target/release locally. Copy this matrix target's
+          # binaries there once so the Node-only lanes need no other builds.
+          EXE=""
+          [[ "${{ matrix.target }}" == *windows* ]] && EXE=".exe"
+          SRC="target/${{ matrix.target }}/release"
+          mkdir -p target/release
+          for bin in bfc bfrun bfnative binrun bfinterp bfjit bfwasm bfjs bf2c bfdbg; do
+            cp "$SRC/$bin$EXE" "target/release/$bin$EXE"
+          done
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: differential test (Node.js 22)
+        shell: bash
+        run: python3 scripts/differential_test_all.py . --only-node --require-all
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: differential test (Node.js 24)
+        shell: bash
+        run: python3 scripts/differential_test_all.py . --only-node --require-all
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: full differential and browser test suite (Node.js 26)
+        shell: bash
+        run: python3 scripts/differential_test_all.py . --require-all --examples
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -7,6 +7,10 @@ edition = "2024"
 bfformat = { path = "../bfformat" }
 bfc = { path = "../bfc" }
 
+[[bin]]
+name = "binrun"
+path = "src/bin/binrun.rs"
+
 [lints.rust]
 # `cargo-llvm-cov` sets these cfgs for coverage builds.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage, coverage_nightly)'] }

@@ -65,6 +65,7 @@ jobs:
           cp target/${{ matrix.target }}/release/bfc "$staging/"
           cp target/${{ matrix.target }}/release/bfrun "$staging/"
           cp target/${{ matrix.target }}/release/bfnative "$staging/"
+          cp target/${{ matrix.target }}/release/binrun "$staging/"
           cp target/${{ matrix.target }}/release/bfinterp "$staging/"
           cp target/${{ matrix.target }}/release/bfjit "$staging/"
           cp target/${{ matrix.target }}/release/bfwasm "$staging/"
@@ -85,6 +86,7 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/bfc.exe" $staging/
           Copy-Item "target/${{ matrix.target }}/release/bfrun.exe" $staging/
           Copy-Item "target/${{ matrix.target }}/release/bfnative.exe" $staging/
+          Copy-Item "target/${{ matrix.target }}/release/binrun.exe" $staging/
           Copy-Item "target/${{ matrix.target }}/release/bfinterp.exe" $staging/
           Copy-Item "target/${{ matrix.target }}/release/bfjit.exe" $staging/
           Copy-Item "target/${{ matrix.target }}/release/bfwasm.exe" $staging/
