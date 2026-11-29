@@ -159,7 +159,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn x86_rel32_resolves_to_the_label_address() {
         let target = Target::from_name("linux-x86_64").unwrap();
-        let mut module = codegen::emit(&[bfformat::Op::Zero], target);
+        let mut module = codegen::emit_container(&[bfformat::Op::Zero], target);
         assert!(!module.fixups.is_empty());
 
         let layout = Layout {
@@ -190,7 +190,7 @@ mod tests {
             let target = Target::from_name(name).unwrap();
             // A loop keeps real bracket fixups alive through optimization.
             let ops = bfc::optimize::optimize(bfc::parser::parse("+[>+<-]").unwrap());
-            let mut module = codegen::emit(&ops, target);
+            let mut module = codegen::emit_container(&ops, target);
 
             let layout = Layout {
                 code_vaddr: 0x7F00_0000_0000, // a plausible mmap address
@@ -302,7 +302,7 @@ mod tests {
     fn got_fixup_without_a_got_is_an_error() {
         let target = Target::from_name("macos-x86_64").unwrap();
         let ops = bfc::optimize::optimize(bfc::parser::parse("+").unwrap());
-        let mut module = codegen::emit(&ops, target);
+        let mut module = codegen::emit_container(&ops, target);
         assert!(
             module
                 .fixups

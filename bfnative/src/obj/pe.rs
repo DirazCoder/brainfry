@@ -558,7 +558,7 @@ mod tests {
 
     fn build_for(ops: &[bfformat::Op], name: &str) -> Vec<u8> {
         let target = Target::from_name(name).unwrap();
-        let mut m = codegen::emit(ops, target);
+        let mut m = codegen::emit_container(ops, target);
         build(&mut m, target.arch).0
     }
 

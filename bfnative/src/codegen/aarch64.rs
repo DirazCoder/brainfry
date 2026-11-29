@@ -32,8 +32,10 @@
 use bfformat::Op;
 
 use crate::codegen::{
-    ArmAdrpPair, Emitter, GOT_EXIT, GOT_MMAP, GOT_MPROTECT, GOT_READ, GOT_WRITE, MSG_ALLOC,
-    MSG_CAP, MSG_GROW, MSG_IO, MSG_UNDERFLOW, PatchTarget, TAPE_GRAN, TAPE_INITIAL, TAPE_RESERVE,
+    ArmAdrpPair, Emitter, FreestandingIo, GOT_EXIT, GOT_MMAP, GOT_MPROTECT, GOT_READ, GOT_WRITE,
+    MSG_ALLOC, MSG_CAP, MSG_GROW, MSG_IO, MSG_UNDERFLOW, PatchTarget, RawMode, RuntimeCallBackend,
+    TAPE_GRAN, TAPE_INITIAL, TAPE_RESERVE, VTABLE_OFF_CTX, VTABLE_OFF_GETCHAR, VTABLE_OFF_GROW,
+    VTABLE_OFF_PUTCHAR,
 };
 use crate::target::{Os, Target};
 
@@ -105,7 +107,7 @@ struct Rt {
     err_alloc: u32,
 }
 
-pub fn emit(e: &mut Emitter, ops: &[Op], target: Target) {
+pub fn emit(e: &mut Emitter, ops: &[Op], target: Target, raw_mode: Option<RawMode>) {
     let rt = Rt {
         grow: e.internal_label(),
         err_underflow: e.internal_label(),
@@ -118,24 +120,34 @@ pub fn emit(e: &mut Emitter, ops: &[Op], target: Target) {
     match target.os {
         Os::Linux => {
             emit_entry_linux(e, &rt);
-            emit_body(e, ops, Os::Linux, &rt);
+            emit_body(e, ops, RuntimeCallBackend::OsSyscalls, &rt);
             emit_exit_ok_linux(e);
-            emit_grow(e, &rt, Os::Linux);
+            emit_grow(e, &rt, RuntimeCallBackend::OsSyscalls);
             emit_errors_linux(e, &rt);
         }
         Os::Macos => {
             emit_entry_macos(e, &rt);
-            emit_body(e, ops, Os::Macos, &rt);
+            emit_body(e, ops, RuntimeCallBackend::OsLibcalls, &rt);
             emit_exit_ok_macos(e);
-            emit_grow(e, &rt, Os::Macos);
+            emit_grow(e, &rt, RuntimeCallBackend::OsLibcalls);
             emit_errors_macos(e, &rt);
         }
         Os::Windows => {
             emit_entry_windows(e, &rt);
-            emit_body(e, ops, Os::Windows, &rt);
+            emit_body(e, ops, RuntimeCallBackend::OsKernel32, &rt);
             emit_exit_ok_windows(e);
-            emit_grow(e, &rt, Os::Windows);
+            emit_grow(e, &rt, RuntimeCallBackend::OsKernel32);
             emit_errors_windows(e, &rt);
+        }
+        Os::Raw => {
+            let mode = raw_mode
+                .expect("raw targets must be emitted with an explicit RawMode (None given)");
+            let backend = mode.backend();
+            emit_entry_raw(e, &rt);
+            emit_body(e, ops, backend, &rt);
+            emit_exit_ok_raw(e, backend);
+            emit_grow_raw(e, &rt, backend);
+            emit_errors_raw(e, &rt, backend);
         }
     }
 }
@@ -144,19 +156,23 @@ pub fn emit(e: &mut Emitter, ops: &[Op], target: Target) {
 // body
 // ---------------------------------------------------------------------------
 
-fn emit_body(e: &mut Emitter, ops: &[Op], os: Os, rt: &Rt) {
+fn emit_body(e: &mut Emitter, ops: &[Op], backend: RuntimeCallBackend, rt: &Rt) {
     for (i, op) in ops.iter().enumerate() {
         e.bind_here(i as u32);
         match *op {
-            Op::Output => match os {
-                Os::Linux => emit_output_linux(e, rt),
-                Os::Macos => emit_output_macos(e, rt),
-                Os::Windows => emit_output_windows(e, rt),
+            Op::Output => match backend {
+                RuntimeCallBackend::OsSyscalls => emit_output_linux(e, rt),
+                RuntimeCallBackend::OsLibcalls => emit_output_macos(e, rt),
+                RuntimeCallBackend::OsKernel32 => emit_output_windows(e, rt),
+                RuntimeCallBackend::HostVTable => emit_output_vtable(e, rt),
+                RuntimeCallBackend::Freestanding(cfg) => emit_output_freestanding(e, cfg.io),
             },
-            Op::Input => match os {
-                Os::Linux => emit_input_linux(e, rt),
-                Os::Macos => emit_input_macos(e, rt),
-                Os::Windows => emit_input_windows(e, rt),
+            Op::Input => match backend {
+                RuntimeCallBackend::OsSyscalls => emit_input_linux(e, rt),
+                RuntimeCallBackend::OsLibcalls => emit_input_macos(e, rt),
+                RuntimeCallBackend::OsKernel32 => emit_input_windows(e, rt),
+                RuntimeCallBackend::HostVTable => emit_input_vtable(e, rt),
+                RuntimeCallBackend::Freestanding(_) => emit_input_freestanding(e),
             },
             op => emit_op(e, &op, i, rt),
         }
@@ -794,7 +810,7 @@ fn emit_errors_windows(e: &mut Emitter, rt: &Rt) {
 /// newcap = min(RESERVE, max(round64k(needed + 1), round64k(2 * cap)))
 /// commit [round64k(cap), newcap)
 /// ```
-fn emit_grow(e: &mut Emitter, rt: &Rt, os: Os) {
+fn emit_grow(e: &mut Emitter, rt: &Rt, backend: RuntimeCallBackend) {
     e.span("bf_grow: extend the tape (x0 = desired, in/out)");
     e.bind_here(rt.grow);
     // 32-byte frame. AArch64 requires sp to be 16-byte aligned whenever it
@@ -859,8 +875,8 @@ fn emit_grow(e: &mut Emitter, rt: &Rt, os: Os) {
     add_reg(e, X0, BASE, X5);
     mov_reg(e, X1, X6);
 
-    match os {
-        Os::Linux => {
+    match backend {
+        RuntimeCallBackend::OsSyscalls => {
             movz(e, X2, PROT_READ_WRITE);
             movz(e, X8, SYS_MPROTECT);
             svc(e);
@@ -871,7 +887,7 @@ fn emit_grow(e: &mut Emitter, rt: &Rt, os: Os) {
             grow_error_exit(e, rt.err_grow);
             e.bind_here(ok);
         }
-        Os::Macos => {
+        RuntimeCallBackend::OsLibcalls => {
             movz(e, X2, PROT_READ_WRITE);
             call_got(e, GOT_MPROTECT);
             // mprotect: 0 or -1. Zero = success (int return, w0 view).
@@ -880,7 +896,7 @@ fn emit_grow(e: &mut Emitter, rt: &Rt, os: Os) {
             grow_error_exit(e, rt.err_grow);
             e.bind_here(ok);
         }
-        Os::Windows => {
+        RuntimeCallBackend::OsKernel32 => {
             movz(e, X2, MEM_COMMIT);
             movz(e, X3, PAGE_READWRITE);
             call_got(e, IAT_VIRTUALALLOC);
@@ -889,6 +905,11 @@ fn emit_grow(e: &mut Emitter, rt: &Rt, os: Os) {
             cbz64(e, true, X0, ok);
             grow_error_exit(e, rt.err_grow);
             e.bind_here(ok);
+        }
+        // Raw runtimes never reach the container grow: dispatch in emit()
+        // routes Os::Raw to emit_grow_raw before this function is called.
+        RuntimeCallBackend::HostVTable | RuntimeCallBackend::Freestanding(_) => {
+            unreachable!("raw runtimes use emit_grow_raw, not emit_grow")
         }
     }
 
@@ -899,6 +920,278 @@ fn emit_grow(e: &mut Emitter, rt: &Rt, os: Os) {
     ldr_x30_sp(e); // ldr x30, [sp] — restore return address
     add_imm(e, 31, 31, 32); // add sp, sp, #32
     ret(e);
+}
+
+// ---------------------------------------------------------------------------
+// raw .bin runtime (raw-aarch64): AAPCS64 entry, HostVTable hooks,
+// status-code epilogues. No syscalls, no GOT/IAT, no absolute addresses —
+// every branch is PC-relative (b, b.cond, cbz/cbnz), matching the container
+// backends' encoding strategy, so the payload runs wherever it is mapped.
+// ---------------------------------------------------------------------------
+
+/// Entry register contract (AAPCS64):
+///
+/// ```text
+/// x0 = tape_ptr (*mut u8, caller-allocated, zeroed)
+/// x1 = tape_len (usize)
+/// x2 = *const HostVTable, or null under --freestanding
+/// ret = w0 (i32 status code)
+/// ```
+///
+/// Register plan inside the payload (x19-x28 are callee-saved in AAPCS64,
+/// so every vtable call preserves them; x18 is never touched):
+///
+/// ```text
+/// x19 = cell pointer      x20 = tape base (initially tape_ptr)
+/// x21 = tape end          x22 = vtable pointer (null in freestanding)
+/// ```
+///
+/// Frame: `stp x29, x30, [sp, #-64]!` + x19/x20, x21/x22, x23/x24 pairs
+/// (64 bytes, 16-aligned), giving every `blr` call site the alignment
+/// AAPCS64 wants without any dynamic realignment. x23/x24 are saved even
+/// though the body never reads them: the vtable grow routine uses both as
+/// scratch (cell offset and new length), and AAPCS64 makes them
+/// callee-saved, so the entry must preserve the caller's values.
+fn emit_entry_raw(e: &mut Emitter, rt: &Rt) {
+    e.span("entry (raw-aarch64, AAPCS64): save callee-saved, seed tape from x0/x1, park vtable x2");
+    let _ = rt;
+    // 64-byte frame: [sp]=x29, [sp+8]=x30, [sp+16]=x19, [sp+24]=x20,
+    // [sp+32]=x21, [sp+40]=x22, [sp+48]=x23, [sp+56]=x24.
+    stp_x29_x30_sp_minus64(e);
+    stp_x19_x20_sp_16(e);
+    stp_x21_x22_sp_32(e);
+    stp_x23_x24_sp_48(e);
+
+    // Commit the plan: x22 = vtable, x20 = base, x21 = base + len, x19 = base.
+    mov_reg(e, X22, X2);
+    mov_reg(e, BASE, X0);
+    add_reg(e, END, X0, X1); // x21 = tape_ptr + tape_len
+    mov_reg(e, CELL, X0);
+}
+
+/// Shared epilogue: restore the frame and `ret` with the status in w0.
+fn emit_exit_ok_raw(e: &mut Emitter, backend: RuntimeCallBackend) {
+    let _ = backend;
+    e.span("exit_ok: w0 = 0, restore regs, ret");
+    mov_zr(e, X0); // status 0 (Halt)
+    emit_raw_epilogue(e);
+}
+
+/// Frame-restoring tail shared by every raw exit path. Pops must mirror
+/// `emit_entry_raw` exactly.
+fn emit_raw_epilogue(e: &mut Emitter) {
+    ldp_x23_x24_sp_48(e);
+    ldp_x21_x22_sp_32(e);
+    ldp_x19_x20_sp_16(e);
+    ldp_x29_x30_sp_64(e); // add sp, sp, #64 folded into the ldp post-index
+    ret(e);
+}
+
+/// `.` through the vtable: `putchar(ctx, *cell)`. Nonzero w0 → err_io.
+fn emit_output_vtable(e: &mut Emitter, rt: &Rt) {
+    e.span("Output: putchar(ctx, [x19]) via [x22+8]; nonzero → err_io");
+    ldr_base_imm(e, X0, VTABLE_OFF_CTX, X22); // x0 = ctx
+    ldrb_w(e, X1, CELL); // w1 = *cell (zero-extended to x1)
+    ldr_base_imm(e, X16, VTABLE_OFF_PUTCHAR, X22); // x16 = putchar
+    blr_x16(e);
+    cmp_imm(e, X0, 0);
+    let ok = e.internal_label();
+    bcond(e, EQ, ok);
+    b_label(e, rt.err_io);
+    e.bind_here(ok);
+}
+
+/// `,` through the vtable: `getchar(ctx, &cell)`. 0 = byte stored, 1 = EOF
+/// (cell untouched), anything else → err_io.
+fn emit_input_vtable(e: &mut Emitter, rt: &Rt) {
+    e.span("Input: getchar(ctx, &x19) via [x22+16]; 1 = EOF (cell untouched)");
+    ldr_base_imm(e, X0, VTABLE_OFF_CTX, X22); // x0 = ctx
+    mov_reg(e, X1, CELL); // x1 = &cell
+    ldr_base_imm(e, X16, VTABLE_OFF_GETCHAR, X22); // x16 = getchar
+    blr_x16(e);
+    cmp_imm(e, X0, 0);
+    let ok = e.internal_label();
+    bcond(e, EQ, ok); // 0: success
+    cmp_imm(e, X0, 1);
+    let eof = e.internal_label();
+    bcond(e, EQ, eof); // 1: EOF, cell untouched
+    b_label(e, rt.err_io);
+    e.bind_here(ok);
+    e.bind_here(eof);
+}
+
+/// `.` freestanding: no-op, or a volatile byte store to the MMIO address.
+fn emit_output_freestanding(e: &mut Emitter, io: FreestandingIo) {
+    match io {
+        FreestandingIo::None => {
+            e.span("Output: freestanding no-op");
+        }
+        FreestandingIo::MmioOut(addr) => {
+            e.span(format!(
+                "Output: freestanding MMIO store to {addr:#x} (volatile byte)"
+            ));
+            mov_imm64(e, X9, addr);
+            ldrb_w(e, X10, CELL); // w10 = *cell
+            strb_w(e, X10, X9); // [x9] = byte
+        }
+    }
+}
+
+/// `,` freestanding: immediate EOF, cell left untouched by contract.
+fn emit_input_freestanding(e: &mut Emitter) {
+    e.span("Input: freestanding immediate EOF (cell untouched)");
+}
+
+// ---------------------------------------------------------------------------
+// raw grow routine
+// ---------------------------------------------------------------------------
+
+/// Raw-mode grow. `x0` = desired pointer (in/out), same contract as the
+/// container grow. HostVTable mode calls
+/// `grow_tape(ctx, base, cap, min_needed, &new_ptr, &new_len)`; freestanding
+/// mode has no host to ask, so any growth need is the bounds error (2).
+fn emit_grow_raw(e: &mut Emitter, rt: &Rt, backend: RuntimeCallBackend) {
+    e.bind_here(rt.grow);
+    match backend {
+        RuntimeCallBackend::HostVTable => emit_grow_vtable(e, rt),
+        RuntimeCallBackend::Freestanding(_) => {
+            // Freestanding: the caller's tape_len is the hard cap. x0 is
+            // already >= end here, so this is always the bounds error. The
+            // body reached this routine with `bl`, which *overwrote x30*
+            // with grow's return address (ARM64 bl pushes nothing). The
+            // entry prologue saved the caller's x30 at [sp]; reload it so
+            // the shared epilogue's `ret` returns to the entry's caller.
+            e.span("bf_grow: freestanding — no host to ask; bounds error (2)");
+            ldr_x30_sp(e); // restore the entry-saved LR
+            b_label(e, rt.err_cap);
+        }
+        RuntimeCallBackend::OsSyscalls
+        | RuntimeCallBackend::OsLibcalls
+        | RuntimeCallBackend::OsKernel32 => {
+            unreachable!("container runtimes use emit_grow, not emit_grow_raw")
+        }
+    }
+}
+
+/// The vtable-mode grow body. Frame (32 bytes, 16-aligned):
+///
+/// ```text
+/// [sp+0]  saved x30 (blr clobbers LR)
+/// [sp+8]  saved desired pointer (x0 in/out)
+/// [sp+16] out_new_ptr qword
+/// [sp+24] out_new_len qword
+/// ```
+///
+/// `min_needed = desired - base + 1` is passed to the host; policy lives
+/// host-side. The payload verifies `out_new_len >= min_needed` before
+/// rebasing anything.
+fn emit_grow_vtable(e: &mut Emitter, rt: &Rt) {
+    e.span("bf_grow: vtable grow_tape(ctx, base, cap, need, &ptr, &len)");
+    sub_imm(e, 31, 31, 32); // sub sp, sp, #32
+    str_x30_sp(e);
+    str_x0_sp_8(e);
+
+    // The host may MOVE the tape (a Vec realloc), unlike the container
+    // runtimes' commit-in-place reservation. Two offsets must survive the
+    // move, both computed while x20 still holds the old base:
+    //   x23 = desired - base  (the x0 in/out contract)
+    //   x24 = x19 - base      (the cell pointer's own offset)
+    // Both are callee-saved in AAPCS64, so the grow_tape call preserves
+    // them; both are dead outside this routine in raw mode (the entry's
+    // 64-byte frame saves the caller's originals).
+    sub_reg(e, X23, X0, BASE);
+    sub_reg(e, X24, CELL, BASE);
+
+    // Zero the out-params so a failing host can't leave stale successes.
+    mov_zr(e, X9);
+    str_imm(e, X9, 16);
+    str_imm(e, X9, 24);
+
+    // Args: x0 = ctx, x1 = old_ptr, x2 = old_len, x3 = min_needed,
+    // x4 = &out_new_ptr, x5 = &out_new_len.
+    ldr_base_imm(e, X0, VTABLE_OFF_CTX, X22); // x0 = ctx
+    mov_reg(e, X1, BASE); // old_ptr
+    sub_reg(e, X2, END, BASE); // old_len
+    add_imm(e, X3, X23, 1); // min_needed = desired_off + 1
+    add_imm(e, X4, 31, 16); // &out_new_ptr
+    add_imm(e, X5, 31, 24); // &out_new_len
+    ldr_base_imm(e, X16, VTABLE_OFF_GROW, X22); // x16 = grow_tape
+    blr_x16(e);
+
+    // Status != 0 → grow failure (2). Inverted branch so the far jump is
+    // unconditional, per this backend's branch-strategy rule 1.
+    cmp_imm(e, X0, 0);
+    let ok_status = e.internal_label();
+    bcond(e, EQ, ok_status);
+    grow_vtable_error_exit(e, rt.err_grow);
+    e.bind_here(ok_status);
+
+    // x9 = out_new_len; must be >= min_needed (x10 = recomputed).
+    ldr_imm(e, X9, 24);
+    add_imm(e, X10, X23, 1);
+    cmp_reg(e, X9, X10);
+    let ok_len = e.internal_label();
+    bcond(e, HS, ok_len);
+    grow_vtable_error_exit(e, rt.err_grow);
+    e.bind_here(ok_len);
+
+    // Rebase against the (possibly moved) base: x20 = new_base,
+    // x21 = new_base + new_len, x19 = new_base + cell_off (its own
+    // offset, NOT the desired one — BoundsCheck/SetAt/MulAdd/Scan callers
+    // must find the cell pointer where they left it), and x0 = new_base +
+    // desired_off (the in/out contract; MoveRight's `mov x19, x0` then
+    // commits the moved pointer).
+    ldr_imm(e, X10, 16); // x10 = out_new_ptr
+    mov_reg(e, BASE, X10); // x20 = new base
+    add_reg(e, END, X10, X9); // x21 = new base + new len
+    add_reg(e, CELL, X10, X24); // x19 = new_base + cell_off
+    add_reg(e, X0, X10, X23); // x0 = new_base + desired_off
+
+    ldr_x30_sp(e);
+    add_imm(e, 31, 31, 32);
+    ret(e);
+}
+
+/// Error exit from inside the vtable grow: drop grow's 32-byte frame before
+/// jumping to the shared error entry, so the epilogue's pops match the
+/// body's stack level.
+fn grow_vtable_error_exit(e: &mut Emitter, target: u32) {
+    add_imm(e, 31, 31, 32); // add sp, sp, #32 — undo grow's frame
+    b_label(e, target);
+}
+
+// ---------------------------------------------------------------------------
+// error path helpers (raw)
+// ---------------------------------------------------------------------------
+
+/// Raw error entries: w0 = status, shared epilogue. `--trap-on-error`
+/// lowers each entry to `brk #0` instead.
+fn emit_errors_raw(e: &mut Emitter, rt: &Rt, backend: RuntimeCallBackend) {
+    let trap = match backend {
+        RuntimeCallBackend::Freestanding(cfg) => cfg.trap_on_error,
+        _ => false,
+    };
+    for (label, code, note) in [
+        (
+            rt.err_underflow,
+            1u32,
+            "pointer moved left of cell 0 → status 1",
+        ),
+        (rt.err_io, 3, "host I/O error → status 3"),
+        (rt.err_cap, 2, "tape limit exceeded → status 2"),
+        (rt.err_grow, 2, "failed to grow tape → status 2"),
+        (rt.err_alloc, 2, "allocation failure → status 2"),
+    ] {
+        e.bind_here(label);
+        e.span(format!("error path: {note}"));
+        if trap {
+            e.span("  trap: brk #0 (--trap-on-error)");
+            brk(e);
+        } else {
+            movz(e, X0, code);
+            emit_raw_epilogue(e);
+        }
+    }
 }
 
 /// Error exits reached from inside grow (capacity / commit failure): drop
@@ -1071,6 +1364,92 @@ fn mov_imm32(e: &mut Emitter, rd: u32, value: u32) {
     }
 }
 
+// ---- raw .bin runtime encoding helpers ----
+//
+// STP/LDP encodings (64-bit, from the ARM ARM "Load/store register pair"
+// table; imm7 counts 8-byte units):
+//
+//   STP offset:   A900_0000 | imm7<<15 | Rt2<<10 | Rn<<5 | Rt
+//   LDP offset:   A940_0000 | ...
+//   STP pre-index: A980_0000 | ...
+//   LDP post-index: A8C0_0000 | ...
+//
+// Each raw word below is pinned by a golden-encoding unit test
+// (`raw_runtime_helpers_match_reference_encodings`).
+
+/// `stp x29, x30, [sp, #-64]!` — entry prologue of the raw runtime
+/// (imm7 = -64/8 = -8).
+fn stp_x29_x30_sp_minus64(e: &mut Emitter) {
+    e.u32(0xA9BC_7BFD);
+}
+
+/// `stp x23, x24, [sp, #48]`.
+fn stp_x23_x24_sp_48(e: &mut Emitter) {
+    e.u32(0xA903_63F7);
+}
+
+/// `stp x19, x20, [sp, #16]`.
+fn stp_x19_x20_sp_16(e: &mut Emitter) {
+    e.u32(0xA901_53F3);
+}
+
+/// `stp x21, x22, [sp, #32]`.
+fn stp_x21_x22_sp_32(e: &mut Emitter) {
+    e.u32(0xA902_5BF5);
+}
+
+/// `ldp x21, x22, [sp, #32]`.
+fn ldp_x21_x22_sp_32(e: &mut Emitter) {
+    e.u32(0xA942_5BF5);
+}
+
+/// `ldp x19, x20, [sp, #16]`.
+fn ldp_x19_x20_sp_16(e: &mut Emitter) {
+    e.u32(0xA941_53F3);
+}
+
+/// `ldp x23, x24, [sp, #48]`.
+fn ldp_x23_x24_sp_48(e: &mut Emitter) {
+    e.u32(0xA943_63F7);
+}
+
+/// `ldp x29, x30, [sp], #64` — epilogue; the post-index folds the
+/// `add sp, sp, #64` into the load.
+fn ldp_x29_x30_sp_64(e: &mut Emitter) {
+    e.u32(0xA8C4_7BFD);
+}
+
+/// `ldr Xt, [Xn, #imm]` with an arbitrary base register (imm a multiple
+/// of 8) — F9400000 | (imm/8)<<10 | Rn<<5 | Rt. Unlike [`ldr_imm`], which
+/// is hard-wired to sp, this form addresses vtable fields through x22.
+fn ldr_base_imm(e: &mut Emitter, rt: u32, imm: u32, rn: u32) {
+    debug_assert!(imm.is_multiple_of(8) && imm / 8 < 4096);
+    e.u32(0xF940_0000 | ((imm / 8) << 10) | (rn << 5) | rt);
+}
+
+/// `blr x16` — D63F0200. Indirect vtable call through the architectural
+/// scratch register (clobbering x16 is allowed by AAPCS64).
+fn blr_x16(e: &mut Emitter) {
+    e.u32(0xD63F_0200);
+}
+
+/// `brk #0` — D4200000. The `--trap-on-error` fault instruction.
+fn brk(e: &mut Emitter) {
+    e.u32(0xD420_0000);
+}
+
+/// Materializes any u64 constant (movz/movk chain) for MMIO addresses.
+fn mov_imm64(e: &mut Emitter, rd: u32, value: u64) {
+    for hw in 0..4u32 {
+        let chunk = ((value >> (hw * 16)) & 0xFFFF) as u32;
+        if hw == 0 {
+            movz(e, rd, chunk);
+        } else if chunk != 0 {
+            movk(e, rd, chunk, hw);
+        }
+    }
+}
+
 /// `str x30, [sp]` — F90003FE. Grow's return-address save: `blr` overwrites
 /// x30, so a routine that calls and then returns must spill LR first.
 fn str_x30_sp(e: &mut Emitter) {
@@ -1234,7 +1613,7 @@ mod tests {
         sub_w_imm(&mut expected, X9, X9, 7);
         let mut zero = Emitter::new(0);
         strb_wzr(&mut zero, CELL);
-        let module = crate::codegen::emit(
+        let module = crate::codegen::emit_container(
             &[Op::Sub(7), Op::Zero],
             crate::target::Target::from_name("linux-aarch64").unwrap(),
         );
@@ -1255,7 +1634,7 @@ mod tests {
         // bf_grow returns, so MoveRight must reach it with bl (0x94......),
         // never a plain b.
         let ops = [Op::MoveRight(1)];
-        let m = crate::codegen::emit(
+        let m = crate::codegen::emit_container(
             &ops,
             crate::target::Target::from_name("linux-aarch64").unwrap(),
         );
@@ -1269,7 +1648,7 @@ mod tests {
     #[test]
     fn bracket_jump_emits_trampoline_and_far_branch() {
         let ops = [Op::Add(1), Op::JumpIfZero { target: 3 }];
-        let m = crate::codegen::emit(
+        let m = crate::codegen::emit_container(
             &ops,
             crate::target::Target::from_name("linux-aarch64").unwrap(),
         );
@@ -1298,7 +1677,7 @@ mod tests {
         // `bl` pushes nothing on AArch64, so an odd-multiple-of-8 frame
         // misaligns sp and faults with SIGBUS on Apple Silicon.
         let ops = [Op::MoveRight(40_000)];
-        let m = crate::codegen::emit(
+        let m = crate::codegen::emit_container(
             &ops,
             crate::target::Target::from_name("macos-aarch64").unwrap(),
         );
@@ -1322,7 +1701,7 @@ mod tests {
             offset: 1,
             factor: 3,
         }];
-        let m = crate::codegen::emit(
+        let m = crate::codegen::emit_container(
             &ops,
             crate::target::Target::from_name("linux-aarch64").unwrap(),
         );
@@ -1340,7 +1719,7 @@ mod tests {
             offset: isize::MIN,
             factor: 1,
         }];
-        let m = crate::codegen::emit(
+        let m = crate::codegen::emit_container(
             &ops,
             crate::target::Target::from_name("linux-aarch64").unwrap(),
         );
@@ -1357,7 +1736,7 @@ mod tests {
     #[test]
     fn scan_loops_back_to_its_own_start() {
         let ops = [Op::Scan { stride: 1 }];
-        let m = crate::codegen::emit(
+        let m = crate::codegen::emit_container(
             &ops,
             crate::target::Target::from_name("linux-aarch64").unwrap(),
         );
@@ -1385,7 +1764,7 @@ mod tests {
         // stack frames). The x86_64 side of the same check lives in
         // x86_64.rs.
         for name in ["linux-aarch64", "macos-aarch64", "windows-aarch64"] {
-            let m = crate::codegen::emit(
+            let m = crate::codegen::emit_container(
                 &[Op::Input, Op::Output],
                 crate::target::Target::from_name(name).unwrap(),
             );
@@ -1409,7 +1788,7 @@ mod tests {
         let ops = bfc::optimize::optimize(bfc::parser::parse(HELLO_WORLD).unwrap());
         for name in ["linux-aarch64", "macos-aarch64", "windows-aarch64"] {
             let target = crate::target::Target::from_name(name).unwrap();
-            let m = crate::codegen::emit(&ops, target);
+            let m = crate::codegen::emit_container(&ops, target);
             assert!(!m.code.is_empty(), "{name}: no code emitted");
             assert!(m.code.len().is_multiple_of(4), "{name}: word alignment");
             assert!(!m.fixups.is_empty(), "{name}: no fixups to resolve");
@@ -1423,7 +1802,7 @@ mod tests {
         // Immediate operands top out at 4095; a bigger count loads into a
         // register first. 0x8000_0000 is far past any source-level run too.
         let ops = [Op::MoveLeft(0x8000_0000)];
-        let m = crate::codegen::emit(
+        let m = crate::codegen::emit_container(
             &ops,
             crate::target::Target::from_name("linux-aarch64").unwrap(),
         );
@@ -1454,7 +1833,7 @@ mod tests {
             Op::Scan { stride: 5000 },
             Op::Scan { stride: -5000 },
         ];
-        let m = crate::codegen::emit(
+        let m = crate::codegen::emit_container(
             &ops,
             crate::target::Target::from_name("linux-aarch64").unwrap(),
         );

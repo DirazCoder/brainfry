@@ -148,7 +148,7 @@ mod tests {
     use crate::target::Target;
 
     fn build_for(ops: &[bfformat::Op], name: &str) -> Vec<u8> {
-        let mut m = crate::codegen::emit(ops, Target::from_name(name).unwrap());
+        let mut m = crate::codegen::emit_container(ops, Target::from_name(name).unwrap());
         build(&mut m, Target::from_name(name).unwrap().arch).0
     }
 
@@ -193,7 +193,8 @@ mod tests {
         // +[>+<-] keeps a real loop through the optimizer.
         let source = "+[>+<-]";
         let ops = bfc::optimize::optimize(bfc::parser::parse(source).unwrap());
-        let mut m = crate::codegen::emit(&ops, Target::from_name("linux-x86_64").unwrap());
+        let mut m =
+            crate::codegen::emit_container(&ops, Target::from_name("linux-x86_64").unwrap());
         let layout = Layout {
             code_vaddr: 0x4000b0,
             rodata_vaddr: 0x500000,

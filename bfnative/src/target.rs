@@ -2,8 +2,9 @@ use std::fmt;
 
 /// Which instruction set code is generated for. Everything about how a
 /// Brainfuck op becomes instructions is decided by this; how the program
-/// starts, stops, and does I/O is decided by `Os`, so the six targets are
-/// really two instruction backends with three thin runtime layers each.
+/// starts, stops, and does I/O is decided by `Os`, so the eight targets are
+/// really two instruction backends with four thin runtime layers each
+/// (three OS containers plus the raw `.bin` one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     X86_64,
@@ -24,11 +25,20 @@ impl Arch {
 /// Which operating system the executable targets. OS choice never changes
 /// instruction selection — only the entry point, the I/O sequences, symbol
 /// naming, and a couple of object-format quirks, all in the `os` module.
+///
+/// `Raw` is not an OS at all: it marks the two flat, headerless `.bin`
+/// targets (`raw-x86_64`, `raw-aarch64`) whose payload is entered directly
+/// in memory through a cross-OS ABI (SysV AMD64 / AAPCS64) with the host
+/// interface delivered through a `HostVTable` pointer — or, under
+/// `--freestanding`, with no external calls whatsoever. `Os::Raw` can never
+/// be the host OS, so `Target::host()` still only produces the six
+/// container targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
     Linux,
     Macos,
     Windows,
+    Raw,
 }
 
 impl Os {
@@ -37,7 +47,16 @@ impl Os {
             Os::Linux => "linux",
             Os::Macos => "macos",
             Os::Windows => "windows",
+            Os::Raw => "raw",
         }
+    }
+
+    /// Whether an executable for this OS is a flat, headerless `.bin` blob
+    /// rather than a container image. Drives the CLI's default output
+    /// extension, the `--freestanding` acceptance rule, and which object
+    /// writer runs.
+    pub fn is_raw(self) -> bool {
+        self == Os::Raw
     }
 }
 
@@ -48,9 +67,10 @@ pub struct Target {
     pub os: Os,
 }
 
-/// The six supported targets, in the order they're listed in usage text.
-/// 32-bit x86 and 32-bit ARM are deliberately absent — out of scope.
-pub const ALL_TARGETS: [Target; 6] = [
+/// The eight supported targets, in the order they're listed in usage text:
+/// six container targets plus two flat `.bin` ones. 32-bit x86 and 32-bit
+/// ARM are deliberately absent — out of scope.
+pub const ALL_TARGETS: [Target; 8] = [
     Target {
         arch: Arch::X86_64,
         os: Os::Linux,
@@ -74,6 +94,14 @@ pub const ALL_TARGETS: [Target; 6] = [
     Target {
         arch: Arch::Aarch64,
         os: Os::Windows,
+    },
+    Target {
+        arch: Arch::X86_64,
+        os: Os::Raw,
+    },
+    Target {
+        arch: Arch::Aarch64,
+        os: Os::Raw,
     },
 ];
 
@@ -83,8 +111,8 @@ impl Target {
         format!("{}-{}", self.os.name(), self.arch.name())
     }
 
-    /// Parses one of the six canonical names. The error message lists every
-    /// valid name so a typo explains itself.
+    /// Parses one of the eight canonical names. The error message lists
+    /// every valid name so a typo explains itself.
     pub fn from_name(name: &str) -> Result<Target, String> {
         for candidate in ALL_TARGETS {
             if candidate.name() == name {
@@ -155,7 +183,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_six_names() {
+    fn parses_all_eight_names() {
         for target in ALL_TARGETS {
             assert_eq!(Target::from_name(&target.name()), Ok(target));
         }
@@ -166,6 +194,22 @@ mod tests {
         let err = Target::from_name("linux-arm64").unwrap_err();
         assert!(err.contains("linux-aarch64"));
         assert!(err.contains("windows-aarch64"));
+    }
+
+    #[test]
+    fn raw_targets_parse_and_flag_as_raw() {
+        let x86 = Target::from_name("raw-x86_64").unwrap();
+        let arm = Target::from_name("raw-aarch64").unwrap();
+        assert_eq!(x86.arch, Arch::X86_64);
+        assert_eq!(arm.arch, Arch::Aarch64);
+        assert_eq!(x86.os, Os::Raw);
+        assert_eq!(arm.os, Os::Raw);
+        assert!(x86.os.is_raw() && arm.os.is_raw());
+        // No container target is raw, and the host target never is either.
+        for target in ALL_TARGETS {
+            assert_eq!(target.os.is_raw(), target.os == Os::Raw);
+        }
+        assert!(!Target::host().os.is_raw());
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub fn render(module: &Module, target: Target, layout: &Layout) -> String {
         crate::target::Os::Linux => "ELF64 static executable (ET_EXEC, raw syscalls)",
         crate::target::Os::Macos => "Mach-O 64-bit PIE (MH_EXECUTE, libSystem via GOT)",
         crate::target::Os::Windows => "PE32+ executable (kernel32 via IAT)",
+        crate::target::Os::Raw => "flat headerless .bin (PIC, HostVTable / freestanding)",
     };
 
     let mut out = String::new();
@@ -129,7 +130,7 @@ mod tests {
             ("windows-x86_64", "PE32+ executable"),
         ] {
             let target = Target::from_name(name).unwrap();
-            let module = codegen::emit(&[Op::Zero], target);
+            let module = codegen::emit_container(&[Op::Zero], target);
             let text = render(&module, target, &layout());
             assert!(text.contains(expected), "{name}: {text}");
             assert!(text.contains(&format!("; target:  {target}")), "{text}");
@@ -195,7 +196,7 @@ mod tests {
         // A real emission always registers the runtime error strings, so
         // its listing has the rodata section (with printable rendering of
         // the bytes).
-        let module = codegen::emit(&[Op::Zero], target);
+        let module = codegen::emit_container(&[Op::Zero], target);
         assert!(render(&module, target, &layout()).contains("\n; read-only data at"));
     }
 }

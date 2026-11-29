@@ -73,6 +73,10 @@ pub const GOT_EXIT: u32 = 4;
 /// The external functions each OS runtime binds, in GOT/IAT slot order.
 /// Mach-O symbol names get a leading underscore added by the Mach-O writer;
 /// PE import names are used verbatim.
+///
+/// `Os::Raw` needs none: the vtable pointer arrives in a register at entry
+/// (or is null under `--freestanding`), so there is no table to fill and
+/// no `Got` fixup is ever emitted for a raw module.
 pub fn external_symbols(os: Os) -> &'static [&'static str] {
     match os {
         Os::Linux => &[],
@@ -85,8 +89,126 @@ pub fn external_symbols(os: Os) -> &'static [&'static str] {
             "VirtualAlloc",
             "GetLastError",
         ],
+        Os::Raw => &[],
     }
 }
+
+// ---------------------------------------------------------------------------
+// raw .bin runtime model
+// ---------------------------------------------------------------------------
+
+/// How a flat, headerless `.bin` payload (`Os::Raw` targets) talks to the
+/// world outside its own machine code. This is the `RuntimeCallBackend`
+/// axis that was implicit in the three container runtimes — Linux speaks
+/// `syscall`, macOS speaks `call [rip+GOT]`, Windows speaks `call [rip+IAT]`
+/// — made explicit for the one target family that has no OS to ask for
+/// conventions.
+///
+/// The two raw modes share *every* op-lowering rule with the container
+/// backends (the same per-op machine code, the same label/fixup protocol);
+/// only the four runtime seams differ, and each backend routes them through
+/// this enum instead of its own private copies:
+///
+/// - entry:  set up the tape registers from the ABI arguments, save
+///   callee-saved state, park the vtable where the I/O hooks reach it;
+/// - hooks:  `.` / `,` lower to calls through the vtable, or to a no-op /
+///   MMIO store / immediate-EOF when the vtable is absent;
+/// - grow:   tape extension either calls `grow_tape` or hits a hard
+///   capacity error;
+/// - exits:  a shared epilogue restores state and returns the standardized
+///   status code in `eax` / `w0` — never an OS `exit` syscall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeCallBackend {
+    /// Linux: raw `syscall` instructions, process-terminating exits.
+    OsSyscalls,
+    /// macOS: libSystem through the GOT, process-terminating exits.
+    OsLibcalls,
+    /// Windows: kernel32 through the IAT, process-terminating exits.
+    OsKernel32,
+    /// Flat `.bin` with a caller-supplied `HostVTable` (Mode A). I/O and
+    /// tape growth are indirect calls through it; exits `ret` a status.
+    HostVTable,
+    /// Flat `.bin` with no vtable at all (`--freestanding`, Mode B): no
+    /// external call is ever emitted. Tape growth beyond `tape_len` is a
+    /// status-2 error (or a trap with `--trap-on-error`), output is a
+    /// no-op or an MMIO store, input is immediate EOF.
+    Freestanding(FreestandingConfig),
+}
+
+/// Freestanding I/O behavior, per the CLI's `--mmio-out` flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreestandingIo {
+    /// `.` is a no-op and `,` is immediate EOF (cell untouched).
+    None,
+    /// `.` stores the byte at `mmio_addr` (volatile, byte-wide) and `,` is
+    /// immediate EOF.
+    MmioOut(u64),
+}
+
+/// The full `--freestanding` configuration surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreestandingConfig {
+    /// What `.` lowers to (no-op or MMIO store); `,` is always EOF.
+    pub io: FreestandingIo,
+    /// With `--trap-on-error`, every error path executes `ud2`/`brk #0`
+    /// instead of returning a status code — for bare-metal payloads that
+    /// prefer a fault over a soft return.
+    pub trap_on_error: bool,
+}
+
+impl RuntimeCallBackend {
+    /// Maps a container target's `Os` onto its runtime. `Os::Raw` is not
+    /// allowed here: raw modules choose their runtime explicitly through
+    /// [`RawMode`], because the CLI flags (`--freestanding` and friends)
+    /// decide it, not the target name.
+    pub fn for_os(os: Os) -> RuntimeCallBackend {
+        match os {
+            Os::Linux => RuntimeCallBackend::OsSyscalls,
+            Os::Macos => RuntimeCallBackend::OsLibcalls,
+            Os::Windows => RuntimeCallBackend::OsKernel32,
+            Os::Raw => panic!("raw targets pick their runtime through RawMode, not Os"),
+        }
+    }
+}
+
+/// Which of the two raw execution sub-modes a `.bin` payload is built for.
+/// This is the codegen-side view of the CLI's `--freestanding` flag; the
+/// plain host-vtable mode is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawMode {
+    /// Mode A: the caller passes a `HostVTable` pointer in `rdx`/`x2`.
+    HostVTable,
+    /// Mode B: the caller passes null; no external calls are ever emitted.
+    Freestanding(FreestandingConfig),
+}
+
+impl RawMode {
+    pub fn backend(self) -> RuntimeCallBackend {
+        match self {
+            RawMode::HostVTable => RuntimeCallBackend::HostVTable,
+            RawMode::Freestanding(cfg) => RuntimeCallBackend::Freestanding(cfg),
+        }
+    }
+}
+
+/// Standardized `.bin` exit status codes (returned in `eax` / `w0`). These
+/// are *returns*, not process exits: the caller owns the process lifetime.
+/// The numbering is shared by both raw modes and both architectures.
+pub const RAW_EXIT_OK: i32 = 0;
+pub const RAW_EXIT_UNDERFLOW: i32 = 1;
+pub const RAW_EXIT_BOUNDS: i32 = 2;
+pub const RAW_EXIT_IO: i32 = 3;
+
+/// Byte offsets of the four fields inside `#[repr(C)] HostVTable`
+/// (`ctx`, `putchar`, `getchar`, `grow_tape`) — identical on both raw
+/// architectures since the struct is pointer-sized throughout.
+pub const VTABLE_OFF_CTX: u32 = 0;
+pub const VTABLE_OFF_PUTCHAR: u32 = 8;
+pub const VTABLE_OFF_GETCHAR: u32 = 16;
+pub const VTABLE_OFF_GROW: u32 = 24;
+/// Total struct size; a raw entry sequence never needs it, but tests and
+/// the in-memory loader both validate vtable layout against it.
+pub const VTABLE_SIZE: u32 = 32;
 
 #[cfg(test)]
 impl PatchTarget {
@@ -315,11 +437,18 @@ impl Module {
 }
 
 /// Compiles optimized ops to raw machine code for `target`.
-pub fn emit(ops: &[Op], target: Target) -> Module {
+///
+/// Container targets have exactly one runtime each, chosen by `target.os`.
+/// Raw targets have two (`HostVTable` and `--freestanding`), so callers
+/// must say which one they want through `raw_mode`; passing `None` for a
+/// raw target panics. Container targets ignore the argument (`Some` is
+/// rejected so a future CLI mistake can't silently compile a container
+/// target with raw semantics).
+pub fn emit(ops: &[Op], target: Target, raw_mode: Option<RawMode>) -> Module {
     let mut emitter = Emitter::new(ops.len());
     match target.arch {
-        Arch::X86_64 => x86_64::emit(&mut emitter, ops, target),
-        Arch::Aarch64 => aarch64::emit(&mut emitter, ops, target),
+        Arch::X86_64 => x86_64::emit(&mut emitter, ops, target, raw_mode),
+        Arch::Aarch64 => aarch64::emit(&mut emitter, ops, target, raw_mode),
     }
 
     for (i, off) in emitter.labels.iter().enumerate() {
@@ -340,6 +469,18 @@ pub fn emit(ops: &[Op], target: Target) -> Module {
         rodata: emitter.rodata,
         spans: emitter.spans,
     }
+}
+
+/// Convenience wrapper preserving the old two-argument signature for the
+/// container callers (bfjit, the CLI's six OS targets): runtime is derived
+/// from `target.os`, and a raw target panics — the same contract
+/// `RuntimeCallBackend::for_os` states.
+pub fn emit_container(ops: &[Op], target: Target) -> Module {
+    assert!(
+        !target.os.is_raw(),
+        "emit_container is for OS container targets; use emit with a RawMode"
+    );
+    emit(ops, target, None)
 }
 
 #[cfg(test)]
@@ -394,6 +535,71 @@ mod tests {
                 "GetLastError",
             ]
         );
+        // Raw targets bind nothing: the vtable is a register argument, not
+        // a table the image carries.
+        assert!(external_symbols(Os::Raw).is_empty());
+    }
+
+    #[test]
+    fn runtime_backends_map_one_to_one_onto_container_oses() {
+        assert_eq!(
+            RuntimeCallBackend::for_os(Os::Linux),
+            RuntimeCallBackend::OsSyscalls
+        );
+        assert_eq!(
+            RuntimeCallBackend::for_os(Os::Macos),
+            RuntimeCallBackend::OsLibcalls
+        );
+        assert_eq!(
+            RuntimeCallBackend::for_os(Os::Windows),
+            RuntimeCallBackend::OsKernel32
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "pick their runtime through RawMode")]
+    fn runtime_backend_rejects_a_raw_os() {
+        let _ = RuntimeCallBackend::for_os(Os::Raw);
+    }
+
+    #[test]
+    fn raw_modes_map_onto_their_backends() {
+        assert_eq!(
+            RawMode::HostVTable.backend(),
+            RuntimeCallBackend::HostVTable
+        );
+        for trap in [false, true] {
+            for io in [FreestandingIo::None, FreestandingIo::MmioOut(0x1000_0000)] {
+                let cfg = FreestandingConfig {
+                    io,
+                    trap_on_error: trap,
+                };
+                assert_eq!(
+                    RawMode::Freestanding(cfg).backend(),
+                    RuntimeCallBackend::Freestanding(cfg)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_exit_codes_follow_the_specified_numbering() {
+        // 0 halt, 1 underflow, 2 bounds/growth cap, 3 host I/O — the
+        // contract every raw-mode test asserts against.
+        assert_eq!(RAW_EXIT_OK, 0);
+        assert_eq!(RAW_EXIT_UNDERFLOW, 1);
+        assert_eq!(RAW_EXIT_BOUNDS, 2);
+        assert_eq!(RAW_EXIT_IO, 3);
+    }
+
+    #[test]
+    fn vtable_field_offsets_are_the_repr_c_layout() {
+        // ctx, putchar, getchar, grow_tape: one pointer stride apart.
+        assert_eq!(VTABLE_OFF_CTX, 0);
+        assert_eq!(VTABLE_OFF_PUTCHAR, 8);
+        assert_eq!(VTABLE_OFF_GETCHAR, 16);
+        assert_eq!(VTABLE_OFF_GROW, 24);
+        assert_eq!(VTABLE_SIZE, 32);
     }
 
     #[test]
@@ -438,7 +644,8 @@ mod tests {
         ];
 
         for target in crate::target::ALL_TARGETS {
-            let module = emit(&ops, target);
+            let raw_mode = target.os.is_raw().then_some(RawMode::HostVTable);
+            let module = emit(&ops, target, raw_mode);
             assert!(
                 !module.code.is_empty(),
                 "{}: no code emitted",

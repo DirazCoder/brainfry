@@ -9,6 +9,11 @@ by one shared parser/optimizer front end:
   3. `bfrun`               — bytecode VM (via bfc; the project's ground truth)
   4. `bfnative`            — ahead-of-time native executable
   5. `bfjit`               — JIT: same codegen as bfnative, executed in memory
+  5a. `bfnative raw .bin`  — flat headerless payload for the host arch,
+                             executed in memory through binrun's
+                             HostVTable (statuses mapped to bfrun's
+                             stderr wording; skipped on unsupported hosts
+                             unless --require-all)
   6. `bfwasm`              — standalone .wasm run under wasmtime and Node's WASI API
   7. `bfjs`                — standalone .js run under Node.js and browser engines
   8. `bf2c`                — portable C99 compiled with a host C compiler and run
@@ -435,6 +440,27 @@ def run_native(bfnative: Path, source: str, stdin: str) -> tuple[int, bytes, byt
             return c.returncode, c.stdout, c.stderr
         ensure_executable(exe)
         return run_cmd([str(exe)], stdin)
+
+
+def run_raw_bin(bfnative: Path, binrun: Path, source: str, stdin: str) -> tuple[int, bytes, bytes]:
+    """bfnative --target raw-<host> -> binrun: flat .bin executed in memory.
+
+    The payload returns raw status codes (0/1/2/3); binrun maps them to
+    bfrun's exact stderr wording and exit status, so this lane compares
+    byte-for-byte against every other lane.
+    """
+    with temporary_directory() as td:
+        src = td / "p.bf"
+        blob = td / "p.bin"
+        src.write_text(source, encoding="utf-8")
+        arch = "x86_64" if platform.machine() in ("x86_64", "AMD64") else "aarch64"
+        c = subprocess.run(
+            [str(bfnative), "--target", f"raw-{arch}", str(src), "-o", str(blob)],
+            capture_output=True, check=False,
+        )
+        if c.returncode != 0:
+            return c.returncode, c.stdout, c.stderr
+        return run_cmd([str(binrun), str(blob)], stdin)
 
 
 def run_wasm(bfwasm: Path, source: str, stdin: str) -> tuple[int, bytes, bytes]:
@@ -1015,6 +1041,16 @@ def main(argv: list[str] | None = None) -> int:
         name: release / f"{name}{EXE}"
         for name in ("bfc", "bfrun", "bfnative", "bfinterp", "bfjit", "bfwasm", "bfjs", "bf2c")
     }
+    # The raw .bin lane needs binrun (bfnative's in-memory runner) and a
+    # host arch we can execute in memory. Present but unusable -> skip the
+    # lane unless --require-all, matching how optional runtimes behave.
+    binrun_path = release / f"binrun{EXE}"
+    raw_bin_tools = None
+    if binrun_path.is_file() and platform.machine() in ("x86_64", "AMD64", "aarch64", "arm64"):
+        raw_bin_tools = binrun_path
+    elif args.require_all and not args.only_node:
+        print("missing binrun or a supported host arch for the raw .bin lane", file=sys.stderr)
+        return 1
     mandelbrot_path = root / "examples" / "mandelbrot" / "mandelbrot.bf"
 
     if args.only_wasm_cli:
@@ -1127,6 +1163,11 @@ def main(argv: list[str] | None = None) -> int:
                     ("bfnative", run_native(tools["bfnative"], source, stdin)),
                     ("bfjit", run_source_tool(tools["bfjit"], source, stdin)),
                 ])
+                if raw_bin_tools is not None:
+                    results.append((
+                        "bfnative-raw-bin",
+                        run_raw_bin(tools["bfnative"], raw_bin_tools, source, stdin),
+                    ))
                 if HAVE_WASMTIME:
                     results.append(("bfwasm(wasmtime)", run_wasm(tools["bfwasm"], source, stdin)))
                 if node_bin is not None:

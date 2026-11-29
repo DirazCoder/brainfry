@@ -615,3 +615,251 @@ fn trailing_slash_output_fails_cleanly_at_the_write() {
     assert_eq!(status.code(), Some(1), "stderr: {stderr}");
     assert!(stderr.contains("couldn't write"), "{stderr}");
 }
+
+// ---------------------------------------------------------------------------
+// raw .bin targets: CLI matrix, default outputs, determinism
+// ---------------------------------------------------------------------------
+
+#[test]
+fn raw_targets_default_to_a_bin_output() {
+    let dir = std::env::temp_dir().join("bfnative-e2e-raw-default");
+    fs::create_dir_all(&dir).expect("creating temp dir");
+    let source_path = write_source(&dir, HELLO_WORLD);
+    for target in ["raw-x86_64", "raw-aarch64"] {
+        let (status, stdout, stderr) = run_cli(
+            "raw-default",
+            &[
+                "--target".as_ref(),
+                target.as_ref(),
+                source_path.as_os_str(),
+            ],
+        );
+        assert!(status.success(), "{target}: {stderr} ({stdout})");
+        let out = dir.join("program.bin");
+        assert!(out.exists(), "{target}: program.bin missing ({stdout})");
+        let bytes = fs::read(&out).expect("reading .bin");
+        assert!(!bytes.is_empty(), "{target}: empty .bin");
+        // Headerless by contract: no ELF/Mach-O/PE magic may lead the file.
+        for magic in [
+            [0x7Fu8, b'E', b'L', b'F'],
+            [0xCFu8, 0xFA, 0xED, 0xFE],
+            [b'M', b'Z', 0, 0],
+        ] {
+            assert_ne!(&bytes[..4], &magic, "{target}: container magic found");
+        }
+        // Cleanup so the second target's default output doesn't collide.
+        let _ = fs::remove_file(&out);
+    }
+}
+
+#[test]
+fn raw_bin_emission_is_deterministic_across_repeated_compiles() {
+    let dir = std::env::temp_dir().join("bfnative-e2e-raw-determinism");
+    fs::create_dir_all(&dir).expect("creating temp dir");
+    let source_path = write_source(&dir, HELLO_WORLD);
+    let mut first: Option<Vec<u8>> = None;
+    for i in 0..2 {
+        let out = dir.join(format!("program-{i}.bin"));
+        let (status, _, stderr) = run_cli(
+            "raw-determinism",
+            &[
+                "--target".as_ref(),
+                "raw-aarch64".as_ref(),
+                source_path.as_os_str(),
+                "-o".as_ref(),
+                out.as_os_str(),
+            ],
+        );
+        assert!(status.success(), "{stderr}");
+        let bytes = fs::read(&out).unwrap();
+        match &first {
+            None => first = Some(bytes),
+            Some(a) => assert_eq!(a, &bytes, "two compiles of the same input differ"),
+        }
+    }
+}
+
+#[test]
+fn freestanding_flags_are_rejected_on_container_targets() {
+    let dir = std::env::temp_dir().join("bfnative-e2e-freestanding-reject");
+    fs::create_dir_all(&dir).expect("creating temp dir");
+    let source_path = write_source(&dir, "+.");
+    for target in ["linux-x86_64", "macos-aarch64", "windows-x86_64"] {
+        let (status, _, stderr) = run_cli(
+            "freestanding-reject",
+            &[
+                "--target".as_ref(),
+                target.as_ref(),
+                "--freestanding".as_ref(),
+                source_path.as_os_str(),
+            ],
+        );
+        assert_eq!(status.code(), Some(1), "{target}: {stderr}");
+        assert!(
+            stderr.contains("--freestanding is only valid with the raw targets"),
+            "{target}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn mmio_and_trap_flags_require_freestanding() {
+    let dir = std::env::temp_dir().join("bfnative-e2e-raw-flag-order");
+    fs::create_dir_all(&dir).expect("creating temp dir");
+    let source_path = write_source(&dir, "+.");
+    for flag in ["--mmio-out", "--trap-on-error"] {
+        let args: Vec<std::ffi::OsString> = if flag == "--mmio-out" {
+            vec![
+                "--target".into(),
+                "raw-x86_64".into(),
+                flag.into(),
+                "0x1000".into(),
+                source_path.clone().into(),
+            ]
+        } else {
+            vec![
+                "--target".into(),
+                "raw-x86_64".into(),
+                flag.into(),
+                source_path.clone().into(),
+            ]
+        };
+        let (status, _, stderr) = run_cli(
+            "raw-flag-order",
+            &args.iter().map(|a| a.as_os_str()).collect::<Vec<_>>(),
+        );
+        assert_eq!(status.code(), Some(1), "{flag}: {stderr}");
+        assert!(
+            stderr.contains("requires --freestanding"),
+            "{flag}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn invalid_mmio_address_is_rejected() {
+    let dir = std::env::temp_dir().join("bfnative-e2e-mmio-invalid");
+    fs::create_dir_all(&dir).expect("creating temp dir");
+    let source_path = write_source(&dir, "+.");
+    let (status, _, stderr) = run_cli(
+        "mmio-invalid",
+        &[
+            "--target".as_ref(),
+            "raw-x86_64".as_ref(),
+            "--freestanding".as_ref(),
+            "--mmio-out".as_ref(),
+            "zzzz".as_ref(),
+            source_path.as_os_str(),
+        ],
+    );
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("invalid --mmio-out address"), "{stderr}");
+}
+
+#[test]
+fn freestanding_compiles_with_every_flag_combination() {
+    let dir = std::env::temp_dir().join("bfnative-e2e-freestanding-matrix");
+    fs::create_dir_all(&dir).expect("creating temp dir");
+    let source_path = write_source(&dir, "+.");
+    let cases: Vec<(&str, Vec<std::ffi::OsString>)> = vec![
+        (
+            "plain",
+            vec![
+                "--target".into(),
+                "raw-x86_64".into(),
+                "--freestanding".into(),
+            ],
+        ),
+        (
+            "mmio",
+            vec![
+                "--target".into(),
+                "raw-x86_64".into(),
+                "--freestanding".into(),
+                "--mmio-out".into(),
+                "0x10000000".into(),
+            ],
+        ),
+        (
+            "trap",
+            vec![
+                "--target".into(),
+                "raw-aarch64".into(),
+                "--freestanding".into(),
+                "--trap-on-error".into(),
+            ],
+        ),
+        (
+            "mmio+trap",
+            vec![
+                "--target".into(),
+                "raw-aarch64".into(),
+                "--freestanding".into(),
+                "--mmio-out".into(),
+                "0xdeadbeef00".into(),
+                "--trap-on-error".into(),
+            ],
+        ),
+    ];
+    for (tag, extra) in cases {
+        let mut args = extra;
+        args.push(source_path.clone().into());
+        let (status, _, stderr) = run_cli(
+            "freestanding-matrix",
+            &args.iter().map(|a| a.as_os_str()).collect::<Vec<_>>(),
+        );
+        assert!(status.success(), "{tag}: {stderr}");
+        let out = dir.join("program.bin");
+        assert!(out.exists(), "{tag}: output missing");
+        let _ = fs::remove_file(&out);
+    }
+}
+
+#[test]
+fn emit_asm_works_for_raw_targets() {
+    let dir = std::env::temp_dir().join("bfnative-e2e-raw-listing");
+    fs::create_dir_all(&dir).expect("creating temp dir");
+    let source_path = write_source(&dir, HELLO_WORLD);
+    for target in ["raw-x86_64", "raw-aarch64"] {
+        let listing = dir.join(format!("program-{target}.lst"));
+        let (status, _, stderr) = run_cli(
+            "raw-listing",
+            &[
+                "--target".as_ref(),
+                target.as_ref(),
+                "--emit-asm".as_ref(),
+                source_path.as_os_str(),
+                "-o".as_ref(),
+                listing.as_os_str(),
+            ],
+        );
+        assert!(status.success(), "{target}: {stderr}");
+        let text = fs::read_to_string(&listing).expect("reading listing");
+        assert!(text.contains("generated-code listing"), "{target}");
+        assert!(text.contains(&format!("; target:  {target}")), "{target}");
+        assert!(
+            text.contains("flat headerless .bin"),
+            "{target}: format line wrong"
+        );
+    }
+}
+
+#[test]
+fn raw_targets_reject_no_vtable_modes_on_container_defaults() {
+    // --trap-on-error without --freestanding, on a raw target: error (the
+    // flag only modifies the freestanding runtime).
+    let dir = std::env::temp_dir().join("bfnative-e2e-trap-order");
+    fs::create_dir_all(&dir).expect("creating temp dir");
+    let source_path = write_source(&dir, "+.");
+    let (status, _, stderr) = run_cli(
+        "trap-order",
+        &[
+            "--target".as_ref(),
+            "raw-aarch64".as_ref(),
+            "--trap-on-error".as_ref(),
+            source_path.as_os_str(),
+        ],
+    );
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("requires --freestanding"), "{stderr}");
+}

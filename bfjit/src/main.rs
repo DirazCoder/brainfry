@@ -107,7 +107,7 @@ fn run(args: Vec<String>) -> ExitCode {
 
     // One module: entry + body + exits + runtime routines, with fixups
     // for everything whose address wasn't known during emission.
-    let module = codegen::emit(&ops, target);
+    let module = codegen::emit_container(&ops, target);
 
     let got_slots = host::got_slots(target.os);
     launch(prepare_image(
@@ -394,7 +394,7 @@ mod tests {
             // Fake slot values are fine because the image is never executed.
             // At least one slot exercises the table writes on Linux too.
             let slot_count = codegen::external_symbols(target.os).len().max(1);
-            let module = codegen::emit(&[], target);
+            let module = codegen::emit_container(&[], target);
             prepare_image(module, &vec![1; slot_count], alloc, protect).err()
         }
         let alloc: AllocFn = exec::JitRegion::alloc;

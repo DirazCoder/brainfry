@@ -5,5 +5,6 @@ pub mod cli;
 pub mod codegen;
 mod listing;
 mod obj;
+pub mod rawabi;
 mod sha256;
 pub mod target;

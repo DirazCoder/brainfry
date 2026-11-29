@@ -9,6 +9,7 @@
 pub mod elf;
 pub mod macho;
 pub mod pe;
+pub mod raw;
 
 use crate::codegen::{ArmAdrpPair, Fixup, Module, PatchKind, PatchTarget};
 use crate::target::{Os, Target};
@@ -37,6 +38,7 @@ pub fn build(module: &mut Module, target: Target, image_name: &str) -> (Vec<u8>,
         Os::Linux => elf::build(module, target.arch),
         Os::Macos => macho::build(module, target.arch, image_name),
         Os::Windows => pe::build(module, target.arch),
+        Os::Raw => raw::build(module, target.arch),
     }
 }
 

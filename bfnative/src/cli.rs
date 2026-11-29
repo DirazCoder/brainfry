@@ -10,10 +10,18 @@ const USAGE: &str = "usage: bfnative [options] <input.bf>
 
 options:
   -o, --output <file>    output path (default: input basename; .exe for
-                         windows targets)
+                         windows targets, .bin for raw targets)
       --target <name>    linux-x86_64 | linux-aarch64 | macos-x86_64 |
-                         macos-aarch64 | windows-x86_64 | windows-aarch64
-                         (default: host)
+                         macos-aarch64 | windows-x86_64 | windows-aarch64 |
+                         raw-x86_64 | raw-aarch64 (default: host)
+      --freestanding    raw targets only: emit a zero-dependency payload
+                         (no vtable calls; input is immediate EOF, output
+                         is a no-op unless --mmio-out is given;
+                         out-of-bounds growth returns status 2)
+      --mmio-out <addr>  with --freestanding: `.` stores the byte at this
+                         address (hex, e.g. 0x10000000)
+      --trap-on-error    with --freestanding: error paths trap (ud2/brk)
+                         instead of returning a status code
       --emit-asm         write an annotated listing of the generated machine
                          code (.lst) instead of the executable — the old
                          assembly-text output no longer exists since nothing
@@ -28,6 +36,9 @@ struct Options {
     output: Option<String>,
     target: Option<String>,
     emit_asm: bool,
+    freestanding: bool,
+    mmio_out: Option<String>,
+    trap_on_error: bool,
     // --cc / --keep-asm parse for compatibility and warn.
     deprecated: Vec<&'static str>,
 }
@@ -50,6 +61,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
         output,
         target,
         emit_asm,
+        freestanding,
+        mmio_out,
+        trap_on_error,
         deprecated,
     } = options;
 
@@ -74,6 +88,17 @@ pub fn run(args: Vec<String>) -> ExitCode {
         None => Target::host(),
     };
 
+    // The freestanding surface only makes sense for flat .bin payloads:
+    // container targets always have an OS to talk to, so the flags are
+    // rejected with an explanation rather than silently ignored.
+    let raw_mode = match raw_mode_for(target, freestanding, mmio_out, trap_on_error) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let source = match fs::read_to_string(&input) {
         Ok(source) => source,
         Err(err) => {
@@ -94,7 +119,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     };
     let ops = optimize::optimize(raw_ops);
 
-    let mut module = codegen::emit(&ops, target);
+    let mut module = codegen::emit(&ops, target, raw_mode);
 
     let output_path = match output {
         Some(path) => path,
@@ -136,11 +161,79 @@ pub fn run(args: Vec<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Resolves the CLI's raw-mode flags against the chosen target. Container
+/// targets reject every raw flag; raw targets map the flags onto
+/// [`codegen::RawMode`] (the default is the host-vtable mode).
+fn raw_mode_for(
+    target: Target,
+    freestanding: bool,
+    mmio_out: Option<String>,
+    trap_on_error: bool,
+) -> Result<Option<codegen::RawMode>, String> {
+    if !target.os.is_raw() {
+        for (flag, given) in [
+            ("--freestanding", freestanding),
+            ("--mmio-out", mmio_out.is_some()),
+            ("--trap-on-error", trap_on_error),
+        ] {
+            if given {
+                return Err(format!(
+                    "{flag} is only valid with the raw targets \
+                     (raw-x86_64, raw-aarch64), not {target}"
+                ));
+            }
+        }
+        return Ok(None);
+    }
+
+    if !freestanding {
+        for (flag, given) in [
+            ("--mmio-out", mmio_out.is_some()),
+            ("--trap-on-error", trap_on_error),
+        ] {
+            if given {
+                return Err(format!("{flag} requires --freestanding"));
+            }
+        }
+        return Ok(Some(codegen::RawMode::HostVTable));
+    }
+
+    let io = match mmio_out {
+        None => codegen::FreestandingIo::None,
+        Some(text) => {
+            let addr = parse_hex_address(&text)?;
+            codegen::FreestandingIo::MmioOut(addr)
+        }
+    };
+    Ok(Some(codegen::RawMode::Freestanding(
+        codegen::FreestandingConfig { io, trap_on_error },
+    )))
+}
+
+/// Parses `0x`-prefixed or bare hex addresses (accepting an optional
+/// leading `+`), rejecting anything that isn't a canonical u64.
+fn parse_hex_address(text: &str) -> Result<u64, String> {
+    let body = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid --mmio-out address `{text}` (expected hex, e.g. 0x10000000)"
+        ));
+    }
+    u64::from_str_radix(body, 16)
+        .map_err(|_| format!("--mmio-out address `{text}` doesn't fit in 64 bits"))
+}
+
 fn parse_options(args: Vec<String>) -> Result<Options, String> {
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
     let mut target: Option<String> = None;
     let mut emit_asm = false;
+    let mut freestanding = false;
+    let mut mmio_out: Option<String> = None;
+    let mut trap_on_error = false;
     let mut deprecated: Vec<&'static str> = Vec::new();
 
     let mut args = args.into_iter().skip(1);
@@ -149,6 +242,9 @@ fn parse_options(args: Vec<String>) -> Result<Options, String> {
             "-o" | "--output" => output = Some(take_value(&mut args, "--output")?),
             "--target" => target = Some(take_value(&mut args, "--target")?),
             "--emit-asm" => emit_asm = true,
+            "--freestanding" => freestanding = true,
+            "--mmio-out" => mmio_out = Some(take_value(&mut args, "--mmio-out")?),
+            "--trap-on-error" => trap_on_error = true,
             "--cc" => {
                 let _ = take_value(&mut args, "--cc")?;
                 deprecated.push("--cc");
@@ -171,6 +267,9 @@ fn parse_options(args: Vec<String>) -> Result<Options, String> {
         output,
         target,
         emit_asm,
+        freestanding,
+        mmio_out,
+        trap_on_error,
         deprecated,
     })
 }
@@ -186,11 +285,15 @@ fn default_output_path(input_path: &str, target: Target) -> String {
         .into_owned();
     if target.os == Os::Windows {
         output.push_str(".exe");
+    } else if target.os.is_raw() {
+        output.push_str(".bin");
     }
     output
 }
 
 /// Executables need the execute bit; the old toolchain set it implicitly.
+/// A `.bin` payload isn't directly executable (it needs a loader), so the
+/// bit is skipped for raw targets.
 fn mark_executable(path: &str) {
     #[cfg(unix)]
     {
@@ -227,8 +330,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mark_executable_sets_the_mode_on_a_real_file() {
-        // The missing-file test only walks the error arm; this one walks
-        // the success arm (metadata found, mode changed) end to end.
+        // The missing-file test only walks the error arm; this one walks the
+        // success arm (metadata found, mode changed) end to end.
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("bfnative-chmod-{}", std::process::id()));
         std::fs::write(&path, b"#!/bin/sh\n").unwrap();
@@ -248,9 +351,92 @@ mod tests {
     }
 
     #[test]
+    fn default_output_path_adds_bin_for_raw_targets() {
+        let input = "some/dir/program.bf";
+        for name in ["raw-x86_64", "raw-aarch64"] {
+            let target = Target::from_name(name).unwrap();
+            assert_eq!(
+                default_output_path(input, target),
+                "some/dir/program.bin",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn help_flag_is_recognized() {
         assert!(has_help_flag(&["bfnative".into(), "-h".into()]));
         assert!(has_help_flag(&["bfnative".into(), "--help".into()]));
         assert!(!has_help_flag(&["bfnative".into(), "program.bf".into()]));
+    }
+
+    #[test]
+    fn container_targets_reject_every_raw_flag() {
+        let linux = Target::from_name("linux-x86_64").unwrap();
+        assert_eq!(
+            raw_mode_for(linux, false, None, false).unwrap(),
+            None,
+            "no flags -> no raw mode"
+        );
+        for (freestanding, mmio, trap) in [
+            (true, None, false),
+            (false, Some("0x1000".into()), false),
+            (false, None, true),
+        ] {
+            let err = raw_mode_for(linux, freestanding, mmio, trap).unwrap_err();
+            assert!(err.contains("only valid with the raw targets"), "{err}");
+        }
+    }
+
+    #[test]
+    fn raw_target_defaults_to_the_host_vtable_mode() {
+        let raw = Target::from_name("raw-x86_64").unwrap();
+        assert_eq!(
+            raw_mode_for(raw, false, None, false).unwrap(),
+            Some(codegen::RawMode::HostVTable)
+        );
+    }
+
+    #[test]
+    fn freestanding_flags_require_freestanding() {
+        let raw = Target::from_name("raw-aarch64").unwrap();
+        for (mmio, trap) in [(Some("0x1000".to_string()), false), (None, true)] {
+            let err = raw_mode_for(raw, false, mmio, trap).unwrap_err();
+            assert!(err.contains("requires --freestanding"), "{err}");
+        }
+    }
+
+    #[test]
+    fn freestanding_mode_maps_its_flags() {
+        let raw = Target::from_name("raw-x86_64").unwrap();
+        assert_eq!(
+            raw_mode_for(raw, true, None, false).unwrap(),
+            Some(codegen::RawMode::Freestanding(
+                codegen::FreestandingConfig {
+                    io: codegen::FreestandingIo::None,
+                    trap_on_error: false,
+                }
+            ))
+        );
+        assert_eq!(
+            raw_mode_for(raw, true, Some("0x10000000".into()), true).unwrap(),
+            Some(codegen::RawMode::Freestanding(
+                codegen::FreestandingConfig {
+                    io: codegen::FreestandingIo::MmioOut(0x1000_0000),
+                    trap_on_error: true,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn hex_addresses_parse_in_all_accepted_shapes() {
+        assert_eq!(parse_hex_address("0x10000000").unwrap(), 0x1000_0000);
+        assert_eq!(parse_hex_address("10000000").unwrap(), 0x1000_0000);
+        assert_eq!(parse_hex_address("0XAB").unwrap(), 0xAB);
+        assert_eq!(parse_hex_address("0xffffffffffffffff").unwrap(), u64::MAX);
+        assert!(parse_hex_address("0x").is_err(), "empty body");
+        assert!(parse_hex_address("zz").is_err(), "not hex");
+        assert!(parse_hex_address("12 34").is_err(), "space inside");
     }
 }

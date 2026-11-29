@@ -23,11 +23,16 @@ use crate::target::Os;
 
 /// GOT/IAT slot contents as raw addresses, in
 /// [`crate::codegen::external_symbols`] order. Empty on Linux.
+///
+/// `Os::Raw` can never reach the JIT: `Target::host()` derives from the
+/// build's cfg flags and never produces a raw target, and the JIT compiles
+/// for the host only. The arm is the explicit statement of that invariant.
 pub fn got_slots(os: Os) -> Vec<usize> {
     match os {
         Os::Linux => Vec::new(),
         Os::Macos => macos_slots(),
         Os::Windows => windows_slots(),
+        Os::Raw => unreachable!("raw targets have no GOT (the vtable is a register argument)"),
     }
 }
 
