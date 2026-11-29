@@ -329,6 +329,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_options_accepts_an_mmio_out_value() {
+        let options = parse_options(vec![
+            "bfnative".into(),
+            "--mmio-out".into(),
+            "0x1000".into(),
+            "program.bf".into(),
+        ])
+        .unwrap();
+        assert_eq!(options.mmio_out.as_deref(), Some("0x1000"));
+    }
+
+    #[test]
     fn mark_executable_tolerates_a_missing_file() {
         // The chmod is best-effort by design: a path whose metadata can't
         // even be read must be a silent no-op, never a panic.
@@ -434,6 +446,16 @@ mod tests {
                     trap_on_error: true,
                 }
             ))
+        );
+    }
+
+    #[test]
+    fn freestanding_mode_rejects_an_invalid_mmio_address() {
+        let raw = Target::from_name("raw-x86_64").unwrap();
+        let error = raw_mode_for(raw, true, Some("0x".into()), false).unwrap_err();
+        assert_eq!(
+            error,
+            "invalid --mmio-out address `0x` (expected hex, e.g. 0x10000000)"
         );
     }
 

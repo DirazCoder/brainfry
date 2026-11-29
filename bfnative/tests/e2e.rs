@@ -888,6 +888,21 @@ fn mmio_and_trap_flags_require_freestanding() {
 }
 
 #[test]
+fn mmio_out_requires_a_value() {
+    let (status, _, stderr) = run_cli(
+        "mmio-missing-value",
+        &[
+            "--target".as_ref(),
+            "raw-x86_64".as_ref(),
+            "--freestanding".as_ref(),
+            "--mmio-out".as_ref(),
+        ],
+    );
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--mmio-out needs a value"), "{stderr}");
+}
+
+#[test]
 fn invalid_mmio_address_is_rejected() {
     let dir = std::env::temp_dir().join("bfnative-e2e-mmio-invalid");
     fs::create_dir_all(&dir).expect("creating temp dir");

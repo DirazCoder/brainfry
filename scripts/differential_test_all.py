@@ -567,7 +567,7 @@ class QuietHTTPRequestHandler(SimpleHTTPRequestHandler):
 
 
 class BrowserHarness:
-    """One Playwright browser instance per engine for the entire corpus."""
+    """One browser per engine, reusing compiled artifacts across engines."""
 
     def __init__(self, tools: dict[str, Path]):
         self.tools = tools
@@ -577,6 +577,10 @@ class BrowserHarness:
         self.http_root = tempfile.TemporaryDirectory(prefix="bfwasm-browser-")
         self.http_server = None
         self.http_thread = None
+        self._cached_source: str | None = None
+        self._artifacts: dict[str, str] = {}
+        self._split_dir: Path | None = None
+        self._split_counter = 0
         try:
             index_path = Path(self.http_root.name) / "index.html"
             index_path.write_text("<!doctype html><meta charset=utf-8><title>bf</title>", encoding="utf-8")
@@ -599,70 +603,98 @@ class BrowserHarness:
             self.close()
             raise
 
+    def _prepare_source(self, source: str) -> None:
+        if source == self._cached_source:
+            return
+        if self._split_dir is not None:
+            shutil.rmtree(self._split_dir)
+            self._split_dir = None
+        self._cached_source = source
+        self._artifacts.clear()
+
     def run_js(self, engine: str, source: str) -> tuple[int, bytes, bytes]:
-        with temporary_directory() as td:
-            result, js_path = compile_artifact(self.tools["bfjs"], source, ".js", td)
-            if result.returncode != 0:
-                return result.returncode, result.stdout, result.stderr
-            page = self.pages[engine]
-            page.evaluate("window.__bf = { out: [], err: [], thrown: false }")
-            js_code = js_path.read_text(encoding="utf-8").removeprefix("#!/usr/bin/env node\n")
-            page.add_script_tag(content=js_code)
-            captured = page.evaluate("window.__bf")
-            stdout = _decode_browser_byte_string("".join(captured["out"]))
-            stderr = "".join(captured["err"]).encode("utf-8")
-            if stderr:
-                stderr += b"\n"
-            return (1 if captured["thrown"] else 0), stdout, stderr
+        self._prepare_source(source)
+        js_code = self._artifacts.get("js")
+        if js_code is None:
+            with temporary_directory() as td:
+                result, js_path = compile_artifact(self.tools["bfjs"], source, ".js", td)
+                if result.returncode != 0:
+                    return result.returncode, result.stdout, result.stderr
+                js_code = js_path.read_text(encoding="utf-8").removeprefix("#!/usr/bin/env node\n")
+            self._artifacts["js"] = js_code
+        page = self.pages[engine]
+        page.evaluate("window.__bf = { out: [], err: [], thrown: false }")
+        page.add_script_tag(content=js_code)
+        captured = page.evaluate("window.__bf")
+        stdout = _decode_browser_byte_string("".join(captured["out"]))
+        stderr = "".join(captured["err"]).encode("utf-8")
+        if stderr:
+            stderr += b"\n"
+        return (1 if captured["thrown"] else 0), stdout, stderr
 
     def run_wasm(self, engine: str, source: str) -> tuple[int, bytes, bytes]:
-        with temporary_directory() as td:
-            result, wasm_path = compile_artifact(self.tools["bfwasm"], source, ".wasm", td)
-            if result.returncode != 0:
-                return result.returncode, result.stdout, result.stderr
-            wasm_b64 = base64.b64encode(wasm_path.read_bytes()).decode("ascii")
-            page = self.pages[engine]
-            exit_code, stdout, stderr = page.evaluate(BROWSER_WASM_HARNESS_JS, wasm_b64)
-            return exit_code, bytes(stdout), bytes(stderr)
+        self._prepare_source(source)
+        wasm_b64 = self._artifacts.get("wasm")
+        if wasm_b64 is None:
+            with temporary_directory() as td:
+                result, wasm_path = compile_artifact(self.tools["bfwasm"], source, ".wasm", td)
+                if result.returncode != 0:
+                    return result.returncode, result.stdout, result.stderr
+                wasm_b64 = base64.b64encode(wasm_path.read_bytes()).decode("ascii")
+            self._artifacts["wasm"] = wasm_b64
+        page = self.pages[engine]
+        exit_code, stdout, stderr = page.evaluate(BROWSER_WASM_HARNESS_JS, wasm_b64)
+        return exit_code, bytes(stdout), bytes(stderr)
 
     def run_wasm_browser_output(self, engine: str, source: str) -> tuple[int, bytes, bytes]:
-        with temporary_directory() as td:
-            source_path = td / "p.bf"
-            js_path = td / "p.js"
-            source_path.write_text(source, encoding="utf-8")
-            result = subprocess.run(
-                [str(self.tools["bfwasm"]), str(source_path), "--target", "browser", "-o", str(js_path)],
-                capture_output=True,
-                check=False,
-            )
-            if result.returncode != 0:
-                return result.returncode, result.stdout, result.stderr
-
-            page = self.pages[engine]
-            page.evaluate(
-                "window.__bf = { out: [], err: [], thrown: false };"
-                "delete window.__bfwasm;"
-                "delete window.__bfwasmExitCode;"
-            )
-            page.add_script_tag(content=js_path.read_text(encoding="utf-8"))
-            try:
-                page.wait_for_function(
-                    "typeof window.__bfwasmExitCode === 'number'",
-                    timeout=BROWSER_EXECUTION_TIMEOUT_SECONDS * 1000,
+        self._prepare_source(source)
+        js_code = self._artifacts.get("wasm-browser")
+        if js_code is None:
+            with temporary_directory() as td:
+                source_path = td / "p.bf"
+                js_path = td / "p.js"
+                source_path.write_text(source, encoding="utf-8")
+                result = subprocess.run(
+                    [str(self.tools["bfwasm"]), str(source_path), "--target", "browser", "-o", str(js_path)],
+                    capture_output=True,
+                    check=False,
                 )
-            except PlaywrightTimeoutError:
-                return -99, b"<timeout>", b""
-            captured = page.evaluate("window.__bf")
-            stdout = _decode_browser_byte_string("".join(captured["out"]))
-            stderr = "".join(captured["err"]).encode("utf-8")
-            if stderr:
-                stderr += b"\n"
-            return page.evaluate("window.__bfwasmExitCode"), stdout, stderr
+                if result.returncode != 0:
+                    return result.returncode, result.stdout, result.stderr
+                js_code = js_path.read_text(encoding="utf-8")
+            self._artifacts["wasm-browser"] = js_code
+
+        page = self.pages[engine]
+        page.evaluate(
+            "window.__bf = { out: [], err: [], thrown: false };"
+            "delete window.__bfwasm;"
+            "delete window.__bfwasmExitCode;"
+        )
+        page.add_script_tag(content=js_code)
+        try:
+            page.wait_for_function(
+                "typeof window.__bfwasmExitCode === 'number'",
+                timeout=BROWSER_EXECUTION_TIMEOUT_SECONDS * 1000,
+            )
+        except PlaywrightTimeoutError:
+            return -99, b"<timeout>", b""
+        captured = page.evaluate("window.__bf")
+        stdout = _decode_browser_byte_string("".join(captured["out"]))
+        stderr = "".join(captured["err"]).encode("utf-8")
+        if stderr:
+            stderr += b"\n"
+        return page.evaluate("window.__bfwasmExitCode"), stdout, stderr
 
     def run_wasm_split(self, engine: str, source: str, stdin: str) -> tuple[int, bytes, bytes]:
-        with temporary_directory(self.http_root.name) as td:
-            source_path = td / "p.bf"
-            js_path = td / "p.js"
+        self._prepare_source(source)
+        relative_dir = self._artifacts.get("wasm-split")
+        if relative_dir is None:
+            if self._split_dir is None:
+                self._split_counter += 1
+                self._split_dir = Path(self.http_root.name) / f"split-{self._split_counter}"
+                self._split_dir.mkdir()
+            source_path = self._split_dir / "p.bf"
+            js_path = self._split_dir / "p.js"
             source_path.write_text(source, encoding="utf-8")
             result = subprocess.run(
                 [
@@ -679,39 +711,40 @@ class BrowserHarness:
             )
             if result.returncode != 0:
                 return result.returncode, result.stdout, result.stderr
+            relative_dir = self._split_dir.name
+            self._artifacts["wasm-split"] = relative_dir
 
-            relative_dir = td.name
-            page = self.pages[engine]
-            page.goto(self.http_url + "index.html")
-            page.evaluate(
-                """({ input, useBytes }) => {
-                  const capture = { stdout: [], stderr: [] };
-                  globalThis.__bfwasmCapture = capture;
-                  globalThis.__bfwasm = {
-                    stdin: useBytes ? new Uint8Array(input) : "",
-                    onStdout(chunk) { capture.stdout.push(...chunk); },
-                    onStderr(chunk) { capture.stderr.push(...chunk); }
-                  };
-                  delete globalThis.__bfwasmExitCode;
-                }""",
-                {"input": list(stdin.encode("utf-8")), "useBytes": bool(stdin)},
+        page = self.pages[engine]
+        page.goto(self.http_url + "index.html")
+        page.evaluate(
+            """({ input, useBytes }) => {
+              const capture = { stdout: [], stderr: [] };
+              globalThis.__bfwasmCapture = capture;
+              globalThis.__bfwasm = {
+                stdin: useBytes ? new Uint8Array(input) : "",
+                onStdout(chunk) { capture.stdout.push(...chunk); },
+                onStderr(chunk) { capture.stderr.push(...chunk); }
+              };
+              delete globalThis.__bfwasmExitCode;
+            }""",
+            {"input": list(stdin.encode("utf-8")), "useBytes": bool(stdin)},
+        )
+        page.evaluate("url => import(url)", f"{self.http_url}{relative_dir}/p.js")
+        try:
+            page.wait_for_function(
+                "typeof globalThis.__bfwasmExitCode === 'number'",
+                timeout=BROWSER_EXECUTION_TIMEOUT_SECONDS * 1000,
             )
-            page.evaluate("url => import(url)", f"{self.http_url}{relative_dir}/p.js")
-            try:
-                page.wait_for_function(
-                    "typeof globalThis.__bfwasmExitCode === 'number'",
-                    timeout=BROWSER_EXECUTION_TIMEOUT_SECONDS * 1000,
-                )
-            except PlaywrightTimeoutError:
-                return -99, b"<timeout>", b""
-            exit_code, stdout, stderr = page.evaluate(
-                """() => [
-                  globalThis.__bfwasmExitCode,
-                  globalThis.__bfwasmCapture.stdout,
-                  globalThis.__bfwasmCapture.stderr
-                ]"""
-            )
-            return exit_code, bytes(stdout), bytes(stderr)
+        except PlaywrightTimeoutError:
+            return -99, b"<timeout>", b""
+        exit_code, stdout, stderr = page.evaluate(
+            """() => [
+              globalThis.__bfwasmExitCode,
+              globalThis.__bfwasmCapture.stdout,
+              globalThis.__bfwasmCapture.stderr
+            ]"""
+        )
+        return exit_code, bytes(stdout), bytes(stderr)
 
     def close(self):
         for browser in self.browsers.values():
@@ -1177,7 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
                 if cc_info is not None:
                     results.append(("bf2c", run_c(tools["bf2c"], cc_info, source, stdin)))
                 if browser_harness is not None:
-                    browser_ref = run_ref(tools, source, "")
+                    browser_ref = ref if stdin == "" else run_ref(tools, source, "")
                     for engine in ("chromium", "firefox", "webkit"):
                         results.extend([
                             (f"bfjs({engine})", (browser_ref, browser_harness.run_js(engine, source))),

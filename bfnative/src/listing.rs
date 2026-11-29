@@ -121,16 +121,21 @@ mod tests {
     }
 
     #[test]
-    fn render_describes_every_container_format() {
-        // The header's format line is target-specific; all three OSes must
-        // be named (the e2e suite only ever lists for the host target).
+    fn render_describes_every_target_format() {
+        let module = Module {
+            code: Vec::new(),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+            rodata: Vec::new(),
+            spans: Vec::new(),
+        };
         for (name, expected) in [
             ("linux-x86_64", "ELF64 static executable"),
             ("macos-x86_64", "Mach-O 64-bit PIE"),
             ("windows-x86_64", "PE32+ executable"),
+            ("raw-x86_64", "flat headerless .bin"),
         ] {
             let target = Target::from_name(name).unwrap();
-            let module = codegen::emit_container(&[Op::Zero], target);
             let text = render(&module, target, &layout());
             assert!(text.contains(expected), "{name}: {text}");
             assert!(text.contains(&format!("; target:  {target}")), "{text}");
