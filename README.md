@@ -230,15 +230,15 @@ Ahead-of-time compile time is excluded. `bfinterp` includes parsing and executio
 
 | Tool | Minimum / median | Faster than `bfinterp` |
 |---|---:|---:|
-| `bfinterp` | 18.334 s / 18.510 s | 1.0x |
-| `bfrun` | 8.415 s / 8.532 s | 2.2x |
-| `bfjit` | 1.617 s / 1.659 s | 11.3x |
-| `bfnative` | 1.655 s / 1.736 s | 11.1x |
-| `bfwasm` (Node WASI Preview 1) | 4.971 s / 5.047 s | 3.7x |
-| `bfjs` (Node) | 3.993 s / 4.011 s | 4.6x |
-| `bf2c` (MSVC `/O2`) | 1.449 s / 1.451 s | 12.7x |
+| `bfinterp` | 17.350 s / 17.394 s | 1.0x |
+| `bfrun` | 7.153 s / 7.204 s | 2.4x |
+| `bfjit` | 1.483 s / 1.484 s | 11.7x |
+| `bfnative` | 1.484 s / 1.486 s | 11.7x |
+| `bfwasm` (Node WASI Preview 1) | 4.587 s / 4.600 s | 3.8x |
+| `bfjs` (Node) | 3.708 s / 3.718 s | 4.7x |
+| `bf2c` (MSVC `/O2`) | 1.365 s / 1.368 s | 12.7x |
 
-The reference interpreter takes eighteen seconds to draw a Mandelbrot set, so you'll have time to wonder whether it hung. It didn't. The winner is C, which will surprise nobody who has argued about this online.
+The reference interpreter takes seventeen seconds to draw a Mandelbrot set, so you'll have time to wonder whether it hung. It didn't. The winner is C, which will surprise nobody who has argued about this online.
 
 To repeat the comparison, run `scripts/benchmark_all.py`. It reports compiler times separately and adds the C and Node lanes if those tools are installed.
 
