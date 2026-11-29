@@ -23,10 +23,11 @@ stdout, stderr, and exit status must match bfrun byte-for-byte (with CRLF
 normalized to LF on Windows). Browser lanes without configured browser hooks
 use empty stdin because browser execution has EOF semantics; the split-loader
 lane supplies corpus stdin through __bfwasm.
-The corpus is the 27-program set from differential_test.py (deep nesting,
-multiplication loops, tape growth to 200k cells, wraparound, EOF semantics,
-stdin echo, runtime-error paths) plus Erik Bosman's mandelbrot.b — the same
-real workload used for the native-vs-bytecode benchmark.
+The corpus covers deep nesting, multiplication loops, tape growth to 200k
+cells, wraparound, EOF semantics, stdin echo, runtime-error paths, and the
+Mandelbrot benchmark at `examples/mandelbrot/mandelbrot.bf`. `--examples` also
+runs every `.bf` file under the repository's `examples/` directory with EOF
+on stdin.
 
 If bfinterp's naive path disagrees with the others, that is a bug in
 bfinterp specifically: it is the newest, least-optimized implementation.
@@ -321,8 +322,7 @@ def find_host_cc() -> tuple[str, tuple[str, ...]] | None:
     return None
 
 
-# (name, source, stdin) — the 27-program corpus from differential_test.py,
-# plus mandelbrot.
+# (name, source, stdin) — regression programs plus mandelbrot.
 CORPUS: list[tuple[str, str, str]] = [
     (
         "hello-world",
@@ -780,7 +780,7 @@ def run_wasm_cli_suite(root: Path, tools: dict[str, Path], require_all: bool) ->
             workdir,
         )
 
-    corpus = CORPUS + load_mandelbrot(root / "tests" / "mandelbrot.b")
+    corpus = CORPUS + load_mandelbrot(root / "examples" / "mandelbrot" / "mandelbrot.bf")
     failures = 0
     comparisons = 0
 
@@ -988,6 +988,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="fail if any runtime/compiler required by selected lanes is missing",
     )
+    parser.add_argument(
+        "--examples",
+        action="store_true",
+        help="also run every .bf file under examples/ with empty stdin",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.repo_root).resolve()
@@ -996,7 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
         name: release / f"{name}{EXE}"
         for name in ("bfc", "bfrun", "bfnative", "bfinterp", "bfjit", "bfwasm", "bfjs", "bf2c")
     }
-    mandelbrot_path = root / "tests" / "mandelbrot.b"
+    mandelbrot_path = root / "examples" / "mandelbrot" / "mandelbrot.bf"
 
     if args.only_wasm_cli:
         return run_wasm_cli_suite(root, tools, args.require_all)
@@ -1055,6 +1060,23 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         corpus = CORPUS + load_mandelbrot(mandelbrot_path)
+        if args.examples:
+            examples_path = root / "examples"
+            if not examples_path.is_dir():
+                print(f"examples directory not found: {examples_path}", file=sys.stderr)
+                return 1
+            example_files = sorted(examples_path.rglob("*.bf"))
+            if not example_files:
+                print(f"no .bf files found under {examples_path}", file=sys.stderr)
+                return 1
+            corpus.extend(
+                (
+                    f"examples/{path.relative_to(examples_path).as_posix()}",
+                    path.read_text(encoding="utf-8"),
+                    "",
+                )
+                for path in example_files
+            )
 
         qemu_env = os.environ.get("QEMU_AARCH64", "").strip()
         qemu_path = shutil.which(qemu_env) if qemu_env else None

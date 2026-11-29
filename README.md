@@ -28,6 +28,23 @@ cargo build --release
 
 Binaries land in `target/release`. Cargo and your host linker are all the build needs. A C compiler, Node.js, or a WASI runtime only matters if you choose the generated C, JavaScript, or WASI output. If the build passes on the first try, that's fine. Just be a little suspicious.
 
+## Prebuilt npm package
+
+Prebuilt binaries are also available directly from the [GitHub Releases](https://github.com/DirazCoder/brainfry/releases/latest): download the archive for your OS and architecture, or use the `brainfry.wasm` asset. If you prefer running the bundled tools through `npx`, [`brainfry-npm`](https://www.npmjs.com/package/brainfry-npm) packages the six OS/architecture builds and doesn't require Rust:
+
+```sh
+npx brainfry-npm bfinterp program.bf
+npx brainfry-npm bfc program.bf       # writes program.bfry
+npx brainfry-npm bfrun program.bfry
+npx brainfry-npm bfnative program.bf
+```
+
+The package also exposes each tool as a standalone command. Use this form for `bfjit`, which isn't included in the multicall command:
+
+```sh
+npx -p brainfry-npm bfjit program.bf
+```
+
 ## One WASI build of the toolset
 
 The combined build puts the CLI tools and their shared code in one module:
@@ -224,7 +241,7 @@ A `.bfry` file starts with the `BFRY` magic and format version 2. `bfrun` checks
 
 ## Benchmarks
 
-These numbers come from `mandelbrot.b` on Windows 11 Pro x64, an AMD Ryzen 7 4700U, Node.js 26.13.1, and MSVC `cl /O2`. Every backend matched the 6,240-byte reference output. The table shows three runs after one warm-up. It's a snapshot of one laptop, not a ranking. Your results will vary, as will your thermal throttling.
+These numbers come from `examples/mandelbrot/mandelbrot.bf` on Windows 11 Pro x64, an AMD Ryzen 7 4700U, Node.js 26.13.1, and MSVC `cl /O2`. Every backend matched the 6,240-byte reference output. The table shows three runs after one warm-up. It's a snapshot of one laptop, not a ranking. Your results will vary, as will your thermal throttling.
 
 Ahead-of-time compile time is excluded. `bfinterp` includes parsing and execution, `bfjit` includes its compile step, and Node startup is counted for `bfjs` and `bfwasm`.
 
@@ -258,6 +275,8 @@ The test workflow builds and tests the workspace on six native runners:
 Each job runs formatting and Clippy checks, `cargo +nightly llvm-cov`, and the differential harness. Coverage has to hit 100% for functions, lines, regions, and branches on every target. We know what coverage is worth as a metric. We did it anyway.
 
 The harness runs the Brainfuck corpus through each backend and compares stdout, stderr, and exit status against `bfrun`. That covers the native compiler, JIT, interpreter, C output, WASI, and JavaScript. Node lanes run on versions 22, 24, and 26. The 22 and 24 jobs run only those lanes. The Node 26 job also tests browser output in Chromium, Firefox, and WebKit, split Wasm loader included. A separate Wasmtime job builds and exercises the combined `brainfry.wasm` commands, including file handoff between `bfc` and `bfrun`. The WASI artifact is behavior-tested; the 100% Rust coverage gate is measured by `cargo llvm-cov` on the six native targets. If a runtime or compiler is missing, the job fails. A silently skipped lane is just a green checkmark that lies by omission.
+
+On each of the six native CI runners, the full differential suite also executes all 132 `.bf` programs in `examples/` across the backends, comparing their output, errors, and exit codes against `bfrun` (with EOF on stdin). That makes the collection a broad, real-world Brainfuck conformance and regression suite—not just a set of demos.
 
 ## Limits
 

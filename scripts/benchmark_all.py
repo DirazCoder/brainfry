@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Benchmark Brainfry execution backends on mandelbrot.b.
+"""Benchmark Brainfry execution backends on examples/mandelbrot/mandelbrot.bf.
 
-The same real workload the native-vs-bytecode benchmark used (Erik Bosman's
-mandelbrot.b). Every lane matches the reference output before timing;
+This is the same real workload used for the native-vs-bytecode benchmark.
+Every lane matches the reference output before timing;
 Windows CRLF output is normalized for comparison.
 
 What each lane measures, honestly:
@@ -56,7 +56,7 @@ TOOLS = {
     for name in ("bfc", "bfrun", "bfnative", "bfinterp", "bfjit", "bfjs", "bf2c", "bfwasm")
 }
 
-MANDELBROT = ROOT / "tests" / "mandelbrot.b"
+MANDELBROT = ROOT / "examples" / "mandelbrot" / "mandelbrot.bf"
 EXPECTED = ROOT / "tests" / "mandelbrot.expected"
 
 WASI_RUNNER_JS = """\
@@ -353,7 +353,7 @@ def main() -> int:
             )
 
         print(
-            f"mandelbrot.b — {runs} runs each (min / median), output "
+            f"mandelbrot.bf — {runs} runs each (min / median), output "
             f"{len(expected)} reference bytes, output matched across all lanes\n"
         )
         base_min = rows[0][1][0]

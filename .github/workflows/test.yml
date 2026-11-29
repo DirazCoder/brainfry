@@ -155,7 +155,7 @@ jobs:
 
       - name: full differential and browser test suite (Node.js 26)
         shell: bash
-        run: python3 scripts/differential_test_all.py . --require-all
+        run: python3 scripts/differential_test_all.py . --require-all --examples
 
       # Runs after the other checks so a coverage gap doesn't hide their results.
       # A script because cargo-llvm-cov has no --fail-under-branches.
