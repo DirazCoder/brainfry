@@ -181,19 +181,24 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io;
     use std::rc::Rc;
 
-    struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+    struct SharedWriter {
+        bytes: Rc<RefCell<Vec<u8>>>,
+        flush_count: Rc<Cell<usize>>,
+    }
 
     impl Write for SharedWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(bytes);
+            self.bytes.borrow_mut().extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
+        #[inline(never)]
         fn flush(&mut self) -> io::Result<()> {
+            self.flush_count.set(self.flush_count.get() + 1);
             Ok(())
         }
     }
@@ -240,13 +245,18 @@ mod tests {
     #[test]
     fn stream_callbacks_handle_bytes_eof_and_io_errors() {
         let captured = Rc::new(RefCell::new(Vec::new()));
+        let flush_count = Rc::new(Cell::new(0));
         let mut output_host = host(
             io::Cursor::new(Vec::<u8>::new()),
-            SharedWriter(captured.clone()),
+            SharedWriter {
+                bytes: captured.clone(),
+                flush_count: flush_count.clone(),
+            },
         );
         let output_table = output_host.vtable();
         assert_eq!(unsafe { (output_table.putchar)(output_table.ctx, b'A') }, 0);
         assert_eq!(*captured.borrow(), b"A");
+        assert_eq!(flush_count.get(), 1);
 
         let mut failed_write = host(
             io::Cursor::new(Vec::<u8>::new()),
@@ -267,6 +277,16 @@ mod tests {
         );
         let table = failed_flush.vtable();
         assert_eq!(unsafe { (table.putchar)(table.ctx, b'C') }, -1);
+
+        let mut successful_flush = host(
+            io::Cursor::new(Vec::<u8>::new()),
+            FailingWriter {
+                fail_write: false,
+                fail_flush: false,
+            },
+        );
+        let table = successful_flush.vtable();
+        assert_eq!(unsafe { (table.putchar)(table.ctx, b'D') }, 0);
 
         let mut input_host = host(io::Cursor::new(b"Z".to_vec()), io::sink());
         let table = input_host.vtable();

@@ -204,7 +204,6 @@ mod tests {
         assert_eq!(arm.arch, Arch::Aarch64);
         assert_eq!(x86.os, Os::Raw);
         assert_eq!(arm.os, Os::Raw);
-        assert!(x86.os.is_raw() && arm.os.is_raw());
         // No container target is raw, and the host target never is either.
         for target in ALL_TARGETS {
             assert_eq!(target.os.is_raw(), target.os == Os::Raw);

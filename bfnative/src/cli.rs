@@ -321,6 +321,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mmio_out_requires_a_value() {
+        let error = parse_options(vec!["bfnative".into(), "--mmio-out".into()])
+            .err()
+            .expect("missing --mmio-out value should fail");
+        assert_eq!(error, "--mmio-out needs a value");
+    }
+
+    #[test]
     fn mark_executable_tolerates_a_missing_file() {
         // The chmod is best-effort by design: a path whose metadata can't
         // even be read must be a silent no-op, never a panic.

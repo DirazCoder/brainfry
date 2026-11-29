@@ -300,22 +300,80 @@ pub unsafe fn invoke(
 ///
 /// `bin` must be machine code for the host architecture produced by
 /// `bfnative --target raw-<host arch>`.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    target_arch = "x86_64"
+))]
 unsafe fn invoke_entry(
     bin: &[u8],
     tape_ptr: *mut u8,
     tape_len: usize,
     vtable: *const HostVTable,
 ) -> Result<i32, LoadError> {
+    unsafe { invoke_entry_with(bin, tape_ptr, tape_len, vtable, make_executable) }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    target_arch = "x86_64"
+))]
+unsafe fn invoke_entry_with(
+    bin: &[u8],
+    tape_ptr: *mut u8,
+    tape_len: usize,
+    vtable: *const HostVTable,
+    make_executable: unsafe fn(*mut u8, usize) -> Result<(), String>,
+) -> Result<i32, LoadError> {
     let region = unsafe { map_writable(bin.len()).map_err(LoadError::Mapping)? };
     unsafe {
         core::ptr::copy_nonoverlapping(bin.as_ptr(), region, bin.len());
         make_executable(region, bin.len()).map_err(LoadError::Mapping)?;
         let entry: RawEntry = core::mem::transmute(region);
-        // Cache maintenance on aarch64: freshly written instructions are
-        // invisible to the I-cache until cleaned/invalidated (no-op on
-        // x86-64, where caches are coherent).
-        #[cfg(target_arch = "aarch64")]
+        Ok(entry(tape_ptr, tape_len, vtable))
+    }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    target_arch = "aarch64"
+))]
+unsafe fn invoke_entry(
+    bin: &[u8],
+    tape_ptr: *mut u8,
+    tape_len: usize,
+    vtable: *const HostVTable,
+) -> Result<i32, LoadError> {
+    unsafe {
+        invoke_entry_with(
+            bin,
+            tape_ptr,
+            tape_len,
+            vtable,
+            make_executable,
+            clear_icache,
+        )
+    }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    target_arch = "aarch64"
+))]
+unsafe fn invoke_entry_with(
+    bin: &[u8],
+    tape_ptr: *mut u8,
+    tape_len: usize,
+    vtable: *const HostVTable,
+    make_executable: unsafe fn(*mut u8, usize) -> Result<(), String>,
+    clear_icache: unsafe fn(*mut u8, usize) -> Result<(), String>,
+) -> Result<i32, LoadError> {
+    let region = unsafe { map_writable(bin.len()).map_err(LoadError::Mapping)? };
+    unsafe {
+        core::ptr::copy_nonoverlapping(bin.as_ptr(), region, bin.len());
+        make_executable(region, bin.len()).map_err(LoadError::Mapping)?;
+        let entry: RawEntry = core::mem::transmute(region);
+        // Freshly written instructions are invisible to the AArch64 I-cache
+        // until cleaned and invalidated.
         clear_icache(region, bin.len()).map_err(LoadError::Mapping)?;
         Ok(entry(tape_ptr, tape_len, vtable))
     }
@@ -697,11 +755,7 @@ mod tests {
 
     #[test]
     fn compile_and_run_skips_a_foreign_arch() {
-        let foreign_target = if cfg!(target_arch = "x86_64") {
-            "raw-aarch64"
-        } else {
-            "raw-x86_64"
-        };
+        let foreign_target = raw_target_for_arch(!cfg!(target_arch = "x86_64"));
         assert!(
             compile_and_run("", foreign_target, crate::codegen::RawMode::HostVTable, b"",)
                 .is_none()
@@ -726,11 +780,25 @@ mod tests {
         Some(run(&bin, stdin).expect("in-memory run"))
     }
 
-    const HOST_ARCH_TARGET: &str = if cfg!(target_arch = "x86_64") {
-        "raw-x86_64"
-    } else {
-        "raw-aarch64"
-    };
+    fn raw_target_for_arch(is_x86_64: bool) -> &'static str {
+        if is_x86_64 {
+            "raw-x86_64"
+        } else {
+            "raw-aarch64"
+        }
+    }
+
+    fn host_arch_target() -> &'static str {
+        raw_target_for_arch(cfg!(target_arch = "x86_64"))
+    }
+
+    #[test]
+    fn raw_target_name_selects_both_architectures() {
+        for (is_x86_64, expected) in [(true, "raw-x86_64"), (false, "raw-aarch64")] {
+            let is_x86_64 = std::hint::black_box(is_x86_64);
+            assert_eq!(raw_target_for_arch(is_x86_64), expected);
+        }
+    }
 
     #[test]
     fn hello_world_runs_in_memory_and_prints() {
@@ -738,7 +806,7 @@ mod tests {
                              +++++++..+++.>>.<-.<.+++.------.--------.>>+.>++.";
         let outcome = compile_and_run(
             HELLO,
-            HOST_ARCH_TARGET,
+            host_arch_target(),
             crate::codegen::RawMode::HostVTable,
             b"",
         )
@@ -751,7 +819,7 @@ mod tests {
     fn echo_runs_byte_for_byte() {
         let outcome = compile_and_run(
             ",[.[-],]",
-            HOST_ARCH_TARGET,
+            host_arch_target(),
             crate::codegen::RawMode::HostVTable,
             b"echo, echo, echo\n",
         )
@@ -765,7 +833,7 @@ mod tests {
         // Empty stdin: EOF on the first `,`; the cell stays 0, `+` makes 1.
         let outcome = compile_and_run(
             ",+.",
-            HOST_ARCH_TARGET,
+            host_arch_target(),
             crate::codegen::RawMode::HostVTable,
             b"",
         )
@@ -778,7 +846,7 @@ mod tests {
     fn underflow_returns_status_1() {
         let outcome = compile_and_run(
             "<",
-            HOST_ARCH_TARGET,
+            host_arch_target(),
             crate::codegen::RawMode::HostVTable,
             b"",
         )
@@ -794,7 +862,7 @@ mod tests {
         let source = format!("{}+.", ">".repeat(40_000));
         let outcome = compile_and_run(
             &source,
-            HOST_ARCH_TARGET,
+            host_arch_target(),
             crate::codegen::RawMode::HostVTable,
             b"",
         )
@@ -806,7 +874,7 @@ mod tests {
 
     #[test]
     fn host_io_failure_returns_status_3() {
-        let target = crate::target::Target::from_name(HOST_ARCH_TARGET).unwrap();
+        let target = crate::target::Target::from_name(host_arch_target()).unwrap();
         let ops = bfc::optimize::optimize(bfc::parser::parse("+.+.+.").unwrap());
         let mut module =
             crate::codegen::emit(&ops, target, Some(crate::codegen::RawMode::HostVTable));
@@ -830,7 +898,7 @@ mod tests {
 
     #[test]
     fn invoke_runs_payload_and_propagates_load_errors() {
-        let target = crate::target::Target::from_name(HOST_ARCH_TARGET).unwrap();
+        let target = crate::target::Target::from_name(host_arch_target()).unwrap();
         let ops = bfc::optimize::optimize(bfc::parser::parse("+.").unwrap());
         let mut module =
             crate::codegen::emit(&ops, target, Some(crate::codegen::RawMode::HostVTable));
@@ -844,6 +912,7 @@ mod tests {
         );
         assert_eq!(host.stdout, &[1]);
         assert!(unsafe { invoke(&[], host.tape.as_mut_ptr(), host.tape.len(), &vtable) }.is_err());
+        assert!(run_with_host(&[], 30_000, b"").is_err());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -851,6 +920,73 @@ mod tests {
     fn executable_mapping_errors_are_returned() {
         assert!(unsafe { map_writable(0) }.is_err());
         assert!(unsafe { make_executable(core::ptr::dangling_mut::<u8>(), 1) }.is_err());
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn executable_transition_errors_are_returned_by_invoke_entry() {
+        unsafe fn fail_transition(_base: *mut u8, _len: usize) -> Result<(), String> {
+            Err("injected executable transition failure".to_string())
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let result = unsafe {
+            invoke_entry_with(
+                &[0xC3],
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null(),
+                fail_transition,
+            )
+        };
+        #[cfg(target_arch = "aarch64")]
+        let result = unsafe {
+            invoke_entry_with(
+                &[0xC3],
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null(),
+                fail_transition,
+                clear_icache,
+            )
+        };
+        assert_eq!(
+            result,
+            Err(LoadError::Mapping(
+                "injected executable transition failure".to_string()
+            ))
+        );
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        target_arch = "aarch64"
+    ))]
+    #[test]
+    fn instruction_cache_errors_are_returned_by_invoke_entry() {
+        unsafe fn fail_cache_clear(_base: *mut u8, _len: usize) -> Result<(), String> {
+            Err("injected instruction cache failure".to_string())
+        }
+
+        let result = unsafe {
+            invoke_entry_with(
+                &[0xC3],
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null(),
+                make_executable,
+                fail_cache_clear,
+            )
+        };
+        assert_eq!(
+            result,
+            Err(LoadError::Mapping(
+                "injected instruction cache failure".to_string()
+            ))
+        );
     }
 
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
@@ -868,7 +1004,7 @@ mod tests {
         // carries the observable state.
         let outcome = compile_and_run(
             ",+.",
-            HOST_ARCH_TARGET,
+            host_arch_target(),
             crate::codegen::RawMode::Freestanding(crate::codegen::FreestandingConfig {
                 io: crate::codegen::FreestandingIo::None,
                 trap_on_error: false,
@@ -887,7 +1023,7 @@ mod tests {
         let source = format!("{}+", ">".repeat(40_000));
         let outcome = compile_and_run(
             &source,
-            HOST_ARCH_TARGET,
+            host_arch_target(),
             crate::codegen::RawMode::Freestanding(crate::codegen::FreestandingConfig {
                 io: crate::codegen::FreestandingIo::None,
                 trap_on_error: false,

@@ -1888,4 +1888,16 @@ mod tests {
             RuntimeCallBackend::OsSyscalls,
         );
     }
+
+    #[test]
+    #[should_panic]
+    fn ldr_base_imm_rejects_misaligned_offset() {
+        ldr_base_imm(&mut Emitter::new(0), X0, 1, X1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn ldr_base_imm_rejects_out_of_range_offset() {
+        ldr_base_imm(&mut Emitter::new(0), X0, 4096 * 8, X1);
+    }
 }
