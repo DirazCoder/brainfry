@@ -63,6 +63,8 @@ That flag selects the executable `bfnative` writes; it doesn't change the
 architecture of `brainfry.wasm`. The generated executable still needs a
 matching native OS and CPU to run.
 
+Tagged GitHub releases include the module as `brainfry.wasm`.
+
 ## Run a program
 
 ### Bytecode

@@ -12,7 +12,7 @@ tools:
   bf2c      compile source to C
   bfdbg     debug Brainfuck source
 
-bfjit is not included in the WASI build.";
+bfjit remains a separate native executable and is not a brainfry subcommand.";
 
 fn main() -> ExitCode {
     run(std::env::args().collect())

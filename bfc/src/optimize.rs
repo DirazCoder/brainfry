@@ -14,9 +14,9 @@ pub fn optimize(ops: Vec<Op>) -> Vec<Op> {
         current = fold_zero_loops(current);
         current = fold_scan_loops(current);
         current = fold_generalized_linear_loops(current);
-        current = resolve_jumps(current);
         current = window_pointer_ops(&current);
         current = fold_constant_stores(current);
+        current = resolve_jumps(current);
         current = eliminate_dead_code(current);
         current = resolve_jumps(current);
         if current == previous {
@@ -1517,6 +1517,33 @@ mod tests {
                 Op::Output,
                 Op::JumpIfNonZero { target: 1 }
             ]
+        );
+    }
+
+    #[test]
+    fn resolves_jumps_after_windowing_changes_instruction_indices() {
+        let ops = crate::parser::parse("><+[.]").unwrap();
+        let optimized = optimize(ops);
+        let open = optimized
+            .iter()
+            .position(|op| matches!(op, Op::JumpIfZero { .. }))
+            .unwrap();
+        let close = optimized
+            .iter()
+            .position(|op| matches!(op, Op::JumpIfNonZero { .. }))
+            .unwrap();
+
+        assert_eq!(
+            optimized[open],
+            Op::JumpIfZero {
+                target: close as u32
+            }
+        );
+        assert_eq!(
+            optimized[close],
+            Op::JumpIfNonZero {
+                target: open as u32
+            }
         );
     }
 
