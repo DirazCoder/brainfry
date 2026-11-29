@@ -10,21 +10,21 @@
 //! 2. [`HostCallbacks`] — the reference host: captured stdout, a byte
 //!    queue for stdin, a `Vec<u8>` tape that grows to 1 GiB with the same
 //!    doubling policy as the container runtimes.
-//! 3. [`run_in_memory`] — mmap/VirtualAlloc an RWX page, copy the `.bin`
-//!    bytes, invoke the entry with the ABI argument registers, return the
-//!    status code. On a non-matching host architecture this returns
+//! 3. [`run_in_memory`] — map writable memory, copy the `.bin` bytes, flip
+//!    it to executable, invoke the entry, and return the status code. On a
+//!    non-matching host architecture this returns
 //!    [`LoadError::ArchMismatch`] so callers can fall back to QEMU or
 //!    skip.
 //!
-//! Everything here is `#[cfg]`-gated per OS exactly like `bfjit`'s
-//! `exec.rs` (the W^X discipline there is *its* policy; a test loader may
-//! use a single RWX mapping, which every supported OS allows and which
-//! keeps this module small).
+//! Executable memory follows the same W^X discipline as `bfjit's
+//! `exec.rs`: payload memory is never writable and executable at once.
 
 use core::ffi::c_void;
 
 /// The host interface a raw `.bin` payload calls through (Mode A). The
 /// payload receives `*const HostVTable` in `rdx` (x86-64) / `x2` (aarch64).
+/// Hooks use the raw payload's ABI: SysV64 on x86-64, including Windows,
+/// and the platform C ABI on aarch64.
 ///
 /// All hooks return `i32`: `0` on success, and for `getchar` exactly `1`
 /// for EOF (with `*out_byte` untouched). Any other value is a host I/O
@@ -34,21 +34,31 @@ pub struct HostVTable {
     /// Opaque context passed as the first argument to every hook.
     pub ctx: *mut c_void,
     /// `putchar(ctx, byte)` — write one byte; 0 on success.
-    pub putchar: unsafe extern "C" fn(ctx: *mut c_void, byte: u8) -> i32,
+    pub putchar: PutcharHook,
     /// `getchar(ctx, out_byte)` — read one byte; 0 on byte, 1 on EOF
     /// (cell untouched), anything else on error.
-    pub getchar: unsafe extern "C" fn(ctx: *mut c_void, out_byte: *mut u8) -> i32,
+    pub getchar: GetcharHook,
     /// `grow_tape(ctx, old_ptr, old_len, min_needed_len, out_new_ptr,
     /// out_new_len)` — extend (possibly move) the tape; 0 on success.
-    pub grow_tape: unsafe extern "C" fn(
-        ctx: *mut c_void,
-        old_ptr: *mut u8,
-        old_len: usize,
-        min_needed_len: usize,
-        out_new_ptr: *mut *mut u8,
-        out_new_len: *mut usize,
-    ) -> i32,
+    pub grow_tape: GrowTapeHook,
 }
+
+#[cfg(target_arch = "x86_64")]
+pub type PutcharHook = unsafe extern "sysv64" fn(*mut c_void, u8) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type PutcharHook = unsafe extern "C" fn(*mut c_void, u8) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type GetcharHook = unsafe extern "sysv64" fn(*mut c_void, *mut u8) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type GetcharHook = unsafe extern "C" fn(*mut c_void, *mut u8) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type GrowTapeHook =
+    unsafe extern "sysv64" fn(*mut c_void, *mut u8, usize, usize, *mut *mut u8, *mut usize) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type GrowTapeHook =
+    unsafe extern "C" fn(*mut c_void, *mut u8, usize, usize, *mut *mut u8, *mut usize) -> i32;
 
 // ---------------------------------------------------------------------------
 // reference host
@@ -116,16 +126,26 @@ fn round_gran(value: usize) -> usize {
     (value + HOST_TAPE_GRAN - 1) & !(HOST_TAPE_GRAN - 1)
 }
 
-unsafe extern "C" fn putchar_impl(ctx: *mut c_void, byte: u8) -> i32 {
+macro_rules! define_raw_hook {
+    ($name:ident($($arg:ident: $arg_type:ty),*) -> $return_type:ty $body:block) => {
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "sysv64" fn $name($($arg: $arg_type),*) -> $return_type $body
+
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "C" fn $name($($arg: $arg_type),*) -> $return_type $body
+    };
+}
+
+define_raw_hook!(putchar_impl(ctx: *mut c_void, byte: u8) -> i32 {
     let host = unsafe { &mut *(ctx as *mut HostCallbacks) };
     if let Some(code) = host.fail_putchar.take() {
         return code;
     }
     host.stdout.push(byte);
     0
-}
+});
 
-unsafe extern "C" fn getchar_impl(ctx: *mut c_void, out_byte: *mut u8) -> i32 {
+define_raw_hook!(getchar_impl(ctx: *mut c_void, out_byte: *mut u8) -> i32 {
     let host = unsafe { &mut *(ctx as *mut HostCallbacks) };
     if let Some(code) = host.fail_getchar.take() {
         return code;
@@ -135,56 +155,49 @@ unsafe extern "C" fn getchar_impl(ctx: *mut c_void, out_byte: *mut u8) -> i32 {
             unsafe { *out_byte = byte };
             0
         }
-        // EOF: leave the cell untouched — the payload contract requires it
-        // and this host honors it by simply not writing.
         None => 1,
     }
-}
+});
 
-unsafe extern "C" fn grow_impl(
-    ctx: *mut c_void,
-    old_ptr: *mut u8,
-    old_len: usize,
-    min_needed_len: usize,
-    out_new_ptr: *mut *mut u8,
-    out_new_len: *mut usize,
-) -> i32 {
-    let host = unsafe { &mut *(ctx as *mut HostCallbacks) };
-    if let Some(code) = host.fail_grow.take() {
-        return code;
-    }
-    // The payload always asks for at least old_len + 1; apply the container
-    // doubling policy so growth behavior matches native executables.
-    let target = round_gran(min_needed_len)
-        .max(round_gran(2 * old_len))
-        .min(HOST_TAPE_LIMIT);
-    if target < min_needed_len {
-        // min_needed itself is past the 1 GiB cap.
-        return 2;
-    }
-    // Sanity: the old pointer must be the one we handed out (or the tape
-    // moved under us, which would be a payload bug).
-    debug_assert_eq!(
-        old_ptr as *const u8,
-        host.tape.as_ptr(),
-        "payload tape pointer drifted"
-    );
-    if host.tape.len() >= target {
-        // Already large enough (e.g. a second grow landed inside the same
-        // granule). The Vec never moved, so the old pointer stays valid.
+define_raw_hook!(
+    grow_impl(
+        ctx: *mut c_void,
+        old_ptr: *mut u8,
+        old_len: usize,
+        min_needed_len: usize,
+        out_new_ptr: *mut *mut u8,
+        out_new_len: *mut usize
+    ) -> i32 {
+        let host = unsafe { &mut *(ctx as *mut HostCallbacks) };
+        if let Some(code) = host.fail_grow.take() {
+            return code;
+        }
+        let target = round_gran(min_needed_len)
+            .max(round_gran(2 * old_len))
+            .min(HOST_TAPE_LIMIT);
+        if target < min_needed_len {
+            return 2;
+        }
+        debug_assert_eq!(
+            old_ptr as *const u8,
+            host.tape.as_ptr(),
+            "payload tape pointer drifted"
+        );
+        if host.tape.len() >= target {
+            unsafe {
+                *out_new_ptr = host.tape.as_mut_ptr();
+                *out_new_len = host.tape.len();
+            }
+            return 0;
+        }
+        host.tape.resize(target, 0);
         unsafe {
             *out_new_ptr = host.tape.as_mut_ptr();
             *out_new_len = host.tape.len();
         }
-        return 0;
+        0
     }
-    host.tape.resize(target, 0);
-    unsafe {
-        *out_new_ptr = host.tape.as_mut_ptr();
-        *out_new_len = host.tape.len();
-    }
-    0
-}
+);
 
 // ---------------------------------------------------------------------------
 // in-memory loader & runner
@@ -281,12 +294,8 @@ pub unsafe fn invoke(
     unsafe { invoke_entry(bin, tape_ptr, tape_len, vtable).unwrap_or(-99) }
 }
 
-/// Maps the payload RWX, copies it, and calls it through the raw ABI.
-///
-/// A single RWX mapping is deliberate: this is a test loader, not a
-/// production loader, and it keeps the OS surface to one call on each
-/// platform. (bfjit's stricter W→X flip remains the model for shipped
-/// code.)
+/// Maps writable memory, copies the payload, switches it to read/execute,
+/// and calls it through the raw ABI.
 ///
 /// # Safety
 ///
@@ -304,15 +313,16 @@ unsafe fn invoke_entry(
             expected: expected_arch_name(),
         });
     }
-    let region = unsafe { map_executable(bin.len()).map_err(LoadError::Mapping)? };
+    let region = unsafe { map_writable(bin.len()).map_err(LoadError::Mapping)? };
     unsafe {
         core::ptr::copy_nonoverlapping(bin.as_ptr(), region, bin.len());
+        make_executable(region, bin.len()).map_err(LoadError::Mapping)?;
         let entry: RawEntry = core::mem::transmute(region);
         // Cache maintenance on aarch64: freshly written instructions are
         // invisible to the I-cache until cleaned/invalidated (no-op on
         // x86-64, where caches are coherent).
         #[cfg(target_arch = "aarch64")]
-        clear_icache(region, bin.len());
+        clear_icache(region, bin.len()).map_err(LoadError::Mapping)?;
         Ok(entry(tape_ptr, tape_len, vtable))
     }
 }
@@ -361,10 +371,10 @@ fn expected_arch_name() -> &'static str {
     }
 }
 
-// ---- per-OS executable mappings ----
+// ---- per-OS writable mappings and W^X transitions ----
 
 #[cfg(target_os = "linux")]
-unsafe fn map_executable(len: usize) -> Result<*mut u8, String> {
+unsafe fn map_writable(len: usize) -> Result<*mut u8, String> {
     unsafe extern "C" {
         fn mmap(
             addr: *mut c_void,
@@ -377,21 +387,73 @@ unsafe fn map_executable(len: usize) -> Result<*mut u8, String> {
     }
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
-    const PROT_EXEC: i32 = 4;
     const MAP_PRIVATE: i32 = 0x02;
     const MAP_ANONYMOUS: i32 = 0x20;
     unsafe {
         let p = mmap(
             core::ptr::null_mut(),
             len,
-            PROT_READ | PROT_WRITE | PROT_EXEC,
+            PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS,
             -1,
             0,
         );
         if p as isize == -1 {
             return Err(format!(
-                "mmap RWX failed: {}",
+                "mmap RW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(p as *mut u8)
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn make_executable(base: *mut u8, len: usize) -> Result<(), String> {
+    unsafe extern "C" {
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    }
+    const PROT_READ: i32 = 1;
+    const PROT_EXEC: i32 = 4;
+    unsafe {
+        if mprotect(base as *mut c_void, len, PROT_READ | PROT_EXEC) != 0 {
+            return Err(format!(
+                "mprotect RX failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn map_writable(len: usize) -> Result<*mut u8, String> {
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            off: i64,
+        ) -> *mut c_void;
+    }
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x1000;
+    unsafe {
+        let p = mmap(
+            core::ptr::null_mut(),
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if p as isize == -1 {
+            return Err(format!(
+                "mmap RW failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -400,43 +462,25 @@ unsafe fn map_executable(len: usize) -> Result<*mut u8, String> {
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn map_executable(len: usize) -> Result<*mut u8, String> {
+unsafe fn make_executable(base: *mut u8, len: usize) -> Result<(), String> {
     unsafe extern "C" {
-        fn mmap(
-            addr: *mut c_void,
-            len: usize,
-            prot: i32,
-            flags: i32,
-            fd: i32,
-            off: i64,
-        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     }
     const PROT_READ: i32 = 1;
-    const PROT_WRITE: i32 = 2;
     const PROT_EXEC: i32 = 4;
-    const MAP_PRIVATE: i32 = 0x02;
-    const MAP_ANONYMOUS: i32 = 0x1000;
     unsafe {
-        let p = mmap(
-            core::ptr::null_mut(),
-            len,
-            PROT_READ | PROT_WRITE | PROT_EXEC,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        if p as isize == -1 {
+        if mprotect(base as *mut c_void, len, PROT_READ | PROT_EXEC) != 0 {
             return Err(format!(
-                "mmap RWX failed: {}",
+                "mprotect RX failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        Ok(p as *mut u8)
     }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn map_executable(len: usize) -> Result<*mut u8, String> {
+unsafe fn map_writable(len: usize) -> Result<*mut u8, String> {
     unsafe extern "system" {
         fn VirtualAlloc(
             addr: *mut c_void,
@@ -447,25 +491,57 @@ unsafe fn map_executable(len: usize) -> Result<*mut u8, String> {
     }
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
-    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const PAGE_READWRITE: u32 = 0x04;
     unsafe {
         let p = VirtualAlloc(
             core::ptr::null_mut(),
             len,
             MEM_COMMIT | MEM_RESERVE,
-            PAGE_EXECUTE_READWRITE,
+            PAGE_READWRITE,
         );
         if p.is_null() {
-            return Err("VirtualAlloc RWX failed".to_string());
+            return Err(format!(
+                "VirtualAlloc RW failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         Ok(p as *mut u8)
     }
 }
 
+#[cfg(target_os = "windows")]
+unsafe fn make_executable(base: *mut u8, len: usize) -> Result<(), String> {
+    unsafe extern "system" {
+        fn VirtualProtect(
+            addr: *const c_void,
+            size: usize,
+            new_protect: u32,
+            old_protect: *mut u32,
+        ) -> i32;
+    }
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    unsafe {
+        let mut old_protect = 0;
+        if VirtualProtect(
+            base as *const c_void,
+            len,
+            PAGE_EXECUTE_READ,
+            &mut old_protect,
+        ) == 0
+        {
+            return Err(format!(
+                "VirtualProtect RX failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The canonical aarch64 cache-maintenance sequence (DC CVAU / IC IVAU /
 /// DSB / ISB), same as bfjit's.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-unsafe fn clear_icache(base: *mut u8, len: usize) {
+unsafe fn clear_icache(base: *mut u8, len: usize) -> Result<(), String> {
     unsafe {
         let start = base as usize;
         let end = start + len;
@@ -499,15 +575,34 @@ unsafe fn clear_icache(base: *mut u8, len: usize) {
             out("x12") _,
         );
     }
+    Ok(())
 }
 
 /// macOS aarch64: sys_icache_invalidate through libSystem.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-unsafe fn clear_icache(base: *mut u8, len: usize) {
+unsafe fn clear_icache(base: *mut u8, len: usize) -> Result<(), String> {
     unsafe extern "C" {
         fn sys_icache_invalidate(start: *mut c_void, len: usize);
     }
     unsafe { sys_icache_invalidate(base as *mut c_void, len) };
+    Ok(())
+}
+
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+unsafe fn clear_icache(base: *mut u8, len: usize) -> Result<(), String> {
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn FlushInstructionCache(process: *mut c_void, base: *const c_void, size: usize) -> i32;
+    }
+    unsafe {
+        if FlushInstructionCache(GetCurrentProcess(), base as *const c_void, len) == 0 {
+            return Err(format!(
+                "FlushInstructionCache failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

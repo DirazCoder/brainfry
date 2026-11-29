@@ -239,7 +239,7 @@ jobs:
         run: python3 -m pip install wasmtime
 
       - name: build native reference tools
-        run: cargo build --release -p bfc -p bfrun
+        run: cargo build --release -p bfc -p bfrun -p bfnative
 
       - name: build unified WASI CLI
         run: cargo build --release --target wasm32-wasip1 -p brainfry

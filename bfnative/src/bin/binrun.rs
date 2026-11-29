@@ -53,58 +53,68 @@ impl StreamHost {
     }
 }
 
-unsafe extern "C" fn stream_putchar(_ctx: *mut c_void, byte: u8) -> i32 {
+macro_rules! define_raw_hook {
+    ($name:ident($($arg:ident: $arg_type:ty),*) -> $return_type:ty $body:block) => {
+        #[cfg(target_arch = "x86_64")]
+        unsafe extern "sysv64" fn $name($($arg: $arg_type),*) -> $return_type $body
+
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe extern "C" fn $name($($arg: $arg_type),*) -> $return_type $body
+    };
+}
+
+define_raw_hook!(stream_putchar(_ctx: *mut c_void, byte: u8) -> i32 {
     let mut out = std::io::stdout().lock();
     if out.write_all(&[byte]).is_err() || out.flush().is_err() {
         return -1;
     }
     0
-}
+});
 
-unsafe extern "C" fn stream_getchar(_ctx: *mut c_void, out_byte: *mut u8) -> i32 {
+define_raw_hook!(stream_getchar(_ctx: *mut c_void, out_byte: *mut u8) -> i32 {
     let mut buf = [0u8; 1];
     match std::io::stdin().lock().read(&mut buf) {
-        Ok(0) => 1, // EOF: leave the cell untouched (the contract)
+        Ok(0) => 1,
         Ok(_) => {
-            // stdin is line-buffered through the lock, but a raw 1-byte
-            // read from a pipe delivers exactly what the writer sent.
             unsafe { *out_byte = buf[0] };
             0
         }
         Err(_) => -1,
     }
-}
+});
 
-unsafe extern "C" fn stream_grow(
-    ctx: *mut c_void,
-    old_ptr: *mut u8,
-    old_len: usize,
-    min_needed_len: usize,
-    out_new_ptr: *mut *mut u8,
-    out_new_len: *mut usize,
-) -> i32 {
-    let host = unsafe { &mut *(ctx as *mut StreamHost) };
-    debug_assert_eq!(
-        old_ptr as *const u8,
-        host.tape.as_ptr(),
-        "tape pointer drifted"
-    );
-    let gran = rawabi::HOST_TAPE_GRAN;
-    let limit = rawabi::HOST_TAPE_LIMIT;
-    let round = |v: usize| (v + gran - 1) & !(gran - 1);
-    let target = round(min_needed_len).max(round(2 * old_len)).min(limit);
-    if target < min_needed_len {
-        return 2; // min_needed itself is past the 1 GiB cap
+define_raw_hook!(
+    stream_grow(
+        ctx: *mut c_void,
+        old_ptr: *mut u8,
+        old_len: usize,
+        min_needed_len: usize,
+        out_new_ptr: *mut *mut u8,
+        out_new_len: *mut usize
+    ) -> i32 {
+        let host = unsafe { &mut *(ctx as *mut StreamHost) };
+        debug_assert_eq!(
+            old_ptr as *const u8,
+            host.tape.as_ptr(),
+            "tape pointer drifted"
+        );
+        let gran = rawabi::HOST_TAPE_GRAN;
+        let limit = rawabi::HOST_TAPE_LIMIT;
+        let round = |v: usize| (v + gran - 1) & !(gran - 1);
+        let target = round(min_needed_len).max(round(2 * old_len)).min(limit);
+        if target < min_needed_len {
+            return 2;
+        }
+        if host.tape.len() < target {
+            host.tape.resize(target, 0);
+        }
+        unsafe {
+            *out_new_ptr = host.tape.as_mut_ptr();
+            *out_new_len = host.tape.len();
+        }
+        0
     }
-    if host.tape.len() < target {
-        host.tape.resize(target, 0);
-    }
-    unsafe {
-        *out_new_ptr = host.tape.as_mut_ptr();
-        *out_new_len = host.tape.len();
-    }
-    0
-}
+);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
