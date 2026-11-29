@@ -12,7 +12,6 @@
 //! environment with a Rust compiler.
 
 use std::fs;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -24,6 +23,138 @@ fn write_source(dir: &std::path::Path, source: &str) -> std::path::PathBuf {
     let source_path = dir.join("program.bf");
     fs::write(&source_path, source).expect("writing test program");
     source_path
+}
+
+fn compile_raw_payload(dir: &std::path::Path, name: &str, source: &str) -> std::path::PathBuf {
+    let target = if cfg!(target_arch = "x86_64") {
+        "raw-x86_64"
+    } else {
+        "raw-aarch64"
+    };
+    let source_path = dir.join(format!("{name}.bf"));
+    let bin_path = dir.join(format!("{name}.bin"));
+    fs::write(&source_path, source).expect("writing raw test program");
+    let compiled = Command::new(env!("CARGO_BIN_EXE_bfnative"))
+        .arg("--target")
+        .arg(target)
+        .arg(&source_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("running bfnative");
+    assert!(
+        compiled.status.success(),
+        "bfnative failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    bin_path
+}
+
+fn run_binrun(bin_path: &std::path::Path, args: &[&str], input: &[u8]) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_binrun"))
+        .args(args)
+        .arg(bin_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("running binrun");
+    child
+        .stdin
+        .take()
+        .expect("piping binrun stdin")
+        .write_all(input)
+        .expect("writing binrun stdin");
+    child.wait_with_output().expect("waiting for binrun")
+}
+
+#[cfg(target_arch = "x86_64")]
+fn raw_return_status(status: u8) -> Vec<u8> {
+    vec![0xB8, status, 0, 0, 0, 0xC3]
+}
+
+#[cfg(target_arch = "aarch64")]
+fn raw_return_status(status: u8) -> Vec<u8> {
+    let movz_w0 = 0x5280_0000 | (u32::from(status) << 5);
+    [movz_w0.to_le_bytes(), 0xD65F_03C0_u32.to_le_bytes()].concat()
+}
+
+#[test]
+fn binrun_covers_cli_streams_and_payload_statuses() {
+    let help = Command::new(env!("CARGO_BIN_EXE_binrun"))
+        .arg("--help")
+        .output()
+        .expect("running binrun help");
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("usage: binrun"));
+
+    let short_help = Command::new(env!("CARGO_BIN_EXE_binrun"))
+        .arg("-h")
+        .output()
+        .expect("running binrun short help");
+    assert!(short_help.status.success());
+
+    let no_input = Command::new(env!("CARGO_BIN_EXE_binrun"))
+        .arg("--print-status")
+        .output()
+        .expect("running binrun without input");
+    assert_eq!(no_input.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&no_input.stderr).contains("no input file given"));
+
+    let dir = std::env::temp_dir().join(format!("binrun-e2e-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("creating binrun temp dir");
+    let missing = run_binrun(&dir.join("missing.bin"), &[], b"");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("couldn't read"));
+
+    let empty_payload = dir.join("empty.bin");
+    fs::write(&empty_payload, b"").expect("writing empty payload");
+    let failed_execution = run_binrun(&empty_payload, &[], b"");
+    assert_eq!(failed_execution.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed_execution.stderr).contains("couldn't execute payload"));
+
+    let echo = compile_raw_payload(&dir, "echo", ",.");
+    let output = run_binrun(&echo, &[], b"Q");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"Q");
+
+    let printed_status = run_binrun(&echo, &["--print-status"], b"R");
+    assert!(printed_status.status.success());
+    assert_eq!(printed_status.stdout, b"R0\n");
+
+    let eof = run_binrun(&echo, &[], b"");
+    assert!(eof.status.success());
+    assert_eq!(eof.stdout, b"\0");
+
+    let grow = compile_raw_payload(&dir, "grow", &format!("{}+.", ">".repeat(40_001)));
+    let grown = run_binrun(&grow, &[], b"");
+    assert!(grown.status.success());
+    assert_eq!(grown.stdout, b"\x01");
+
+    for (status, expected) in [
+        (1, "runtime error: pointer moved left of cell 0"),
+        (2, "runtime error: tape limit exceeded (1073741824 bytes)"),
+        (3, "runtime error: I/O error"),
+        (99, "runtime error: unexpected payload status 99"),
+    ] {
+        let payload = dir.join(format!("status-{status}.bin"));
+        fs::write(&payload, raw_return_status(status)).expect("writing status payload");
+        let result = run_binrun(&payload, &[], b"");
+        assert_eq!(result.status.code(), Some(1), "status {status}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(expected),
+            "status {status}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    let status_payload = dir.join("print-status.bin");
+    fs::write(&status_payload, raw_return_status(3)).expect("writing status payload");
+    let result = run_binrun(&status_payload, &["--print-status"], b"");
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"3\n");
+
+    fs::remove_dir_all(&dir).expect("removing binrun temp dir");
 }
 
 #[test]

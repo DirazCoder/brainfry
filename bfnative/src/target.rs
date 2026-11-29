@@ -214,9 +214,14 @@ mod tests {
 
     #[test]
     fn os_from_flags_selects_every_supported_os() {
-        assert_eq!(os_from_flags(true, false, false), Os::Linux);
-        assert_eq!(os_from_flags(false, true, false), Os::Macos);
-        assert_eq!(os_from_flags(false, false, true), Os::Windows);
+        for (flags, expected) in [
+            ((true, false, false), Os::Linux),
+            ((false, true, false), Os::Macos),
+            ((false, false, true), Os::Windows),
+        ] {
+            let (is_linux, is_macos, is_windows) = std::hint::black_box(flags);
+            assert_eq!(os_from_flags(is_linux, is_macos, is_windows), expected);
+        }
     }
 
     #[test]
@@ -227,8 +232,13 @@ mod tests {
 
     #[test]
     fn arch_from_flags_selects_both_architectures() {
-        assert_eq!(arch_from_flags(true, false), Arch::X86_64);
-        assert_eq!(arch_from_flags(false, true), Arch::Aarch64);
+        for (flags, expected) in [
+            ((true, false), Arch::X86_64),
+            ((false, true), Arch::Aarch64),
+        ] {
+            let (is_x86_64, is_aarch64) = std::hint::black_box(flags);
+            assert_eq!(arch_from_flags(is_x86_64, is_aarch64), expected);
+        }
     }
 
     #[test]

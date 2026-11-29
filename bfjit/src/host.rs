@@ -181,4 +181,10 @@ mod tests {
     fn windows_slots_are_unreachable_on_this_host() {
         let _ = got_slots(Os::Windows);
     }
+
+    #[test]
+    #[should_panic(expected = "raw targets have no GOT")]
+    fn raw_slots_are_unreachable() {
+        let _ = got_slots(Os::Raw);
+    }
 }

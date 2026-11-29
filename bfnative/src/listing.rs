@@ -198,5 +198,13 @@ mod tests {
         // the bytes).
         let module = codegen::emit_container(&[Op::Zero], target);
         assert!(render(&module, target, &layout()).contains("\n; read-only data at"));
+
+        let empty_string = Module {
+            rodata: vec![0],
+            ..empty
+        };
+        let text = render(&empty_string, target, &layout());
+        assert!(text.contains("\n; read-only data at"));
+        assert!(!text.contains("\"\""));
     }
 }

@@ -1552,6 +1552,17 @@ fn adrp_str(e: &mut Emitter, rd: u32, str_off: u32) {
 mod tests {
     use super::*;
 
+    fn test_rt() -> Rt {
+        Rt {
+            grow: 0,
+            err_underflow: 1,
+            err_io: 2,
+            err_cap: 3,
+            err_grow: 4,
+            err_alloc: 5,
+        }
+    }
+
     fn w32(code: &[u8], pos: usize) -> u32 {
         u32::from_le_bytes(code[pos..pos + 4].try_into().unwrap())
     }
@@ -1856,5 +1867,25 @@ mod tests {
         };
         let mut e = Emitter::new(0);
         emit_op(&mut e, &Op::Input, 0, &rt);
+    }
+
+    #[test]
+    #[should_panic(expected = "raw runtimes use emit_grow_raw, not emit_grow")]
+    fn container_grow_rejects_raw_backend() {
+        emit_grow(
+            &mut Emitter::new(0),
+            &test_rt(),
+            RuntimeCallBackend::HostVTable,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "container runtimes use emit_grow, not emit_grow_raw")]
+    fn raw_grow_rejects_container_backend() {
+        emit_grow_raw(
+            &mut Emitter::new(0),
+            &test_rt(),
+            RuntimeCallBackend::OsSyscalls,
+        );
     }
 }

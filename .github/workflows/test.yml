@@ -54,10 +54,26 @@ jobs:
         run: |
           cargo build --release --target ${{ matrix.target }} -p bfc -p bfrun -p bfnative -p bfinterp -p bfwasm -p bfjit -p bfjs -p bf2c -p bfdbg -p brainfry
 
-      - name: install cargo-llvm-cov
+      - name: restore cargo-llvm-cov cache
+        id: cargo-llvm-cov-cache
         if: always()
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov*
+          key: cargo-llvm-cov-${{ matrix.os }}-${{ runner.arch }}-0.9.2
+
+      - name: install cargo-llvm-cov
+        id: install-llvm-cov
+        if: always() && steps.cargo-llvm-cov-cache.outputs.cache-hit != 'true'
         shell: bash
         run: cargo install cargo-llvm-cov --locked --version 0.9.2
+
+      - name: save cargo-llvm-cov cache
+        if: always() && steps.install-llvm-cov.outcome == 'success' && steps.cargo-llvm-cov-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov*
+          key: cargo-llvm-cov-${{ matrix.os }}-${{ runner.arch }}-0.9.2
 
       - name: install nightly coverage toolchain
         if: always()

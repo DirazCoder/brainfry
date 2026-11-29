@@ -438,5 +438,9 @@ mod tests {
         assert!(parse_hex_address("0x").is_err(), "empty body");
         assert!(parse_hex_address("zz").is_err(), "not hex");
         assert!(parse_hex_address("12 34").is_err(), "space inside");
+        assert!(
+            parse_hex_address("10000000000000000").is_err(),
+            "address wider than u64"
+        );
     }
 }

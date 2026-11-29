@@ -1834,6 +1834,17 @@ mod tests {
     }
 
     #[test]
+    fn raw_host_vtable_input_emits_for_x86_64() {
+        let target = Target::from_name("raw-x86_64").unwrap();
+        let module = crate::codegen::emit(
+            &[Op::Input],
+            target,
+            Some(crate::codegen::RawMode::HostVTable),
+        );
+        assert!(!module.code.is_empty());
+    }
+
+    #[test]
     fn a_full_program_emits_for_every_target_os() {
         // The classic hello world (with its surviving Sub ops, small
         // MoveLefts, bracket jumps, and MulAdd folds) through each of the
@@ -1903,6 +1914,20 @@ mod tests {
         let m = module(&[Op::MoveRight(200)], "linux-x86_64");
         // 49 8D 84 24 — lea rax, [r12 + disp32] prefix.
         assert!(find(&m.code, &[0x49, 0x8D, 0x84, 0x24]).is_some());
+    }
+
+    #[test]
+    #[should_panic(expected = "container runtimes use emit_grow_common, not emit_grow_raw")]
+    fn raw_grow_rejects_container_backend() {
+        let rt = Rt {
+            grow: 0,
+            err_underflow: 1,
+            err_io: 2,
+            err_cap: 3,
+            err_grow: 4,
+            err_alloc: 5,
+        };
+        emit_grow_raw(&mut Emitter::new(0), &rt, RuntimeCallBackend::OsSyscalls);
     }
 
     #[test]

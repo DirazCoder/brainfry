@@ -10,11 +10,10 @@
 //! 2. [`HostCallbacks`] — the reference host: captured stdout, a byte
 //!    queue for stdin, a `Vec<u8>` tape that grows to 1 GiB with the same
 //!    doubling policy as the container runtimes.
-//! 3. [`run_in_memory`] — map writable memory, copy the `.bin` bytes, flip
-//!    it to executable, invoke the entry, and return the status code. On a
-//!    non-matching host architecture this returns
-//!    [`LoadError::ArchMismatch`] so callers can fall back to QEMU or
-//!    skip.
+//! 3. [`run_with_host`] — map writable memory, copy the `.bin` bytes, flip
+//!    it to executable, invoke the entry, and return the status code. Since
+//!    flat payloads have no architecture header, callers must know the
+//!    payload target and check [`can_execute_in_memory`] before invoking it.
 //!
 //! Executable memory follows the same W^X discipline as `bfjit's
 //! `exec.rs`: payload memory is never writable and executable at once.
@@ -206,8 +205,9 @@ define_raw_hook!(
 /// What can go wrong loading a `.bin` for in-memory execution.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LoadError {
-    /// The payload's architecture doesn't match the host CPU, so it cannot
-    /// be executed here. `expected` is the arch the payload was built for.
+    /// A caller with external target metadata found that the payload's
+    /// architecture doesn't match the host CPU. Flat payloads do not carry
+    /// metadata, so this module cannot produce this variant itself.
     ArchMismatch { expected: &'static str },
     /// The OS refused the executable mapping (size, policy, or OOM).
     Mapping(String),
@@ -230,9 +230,8 @@ pub struct RawRunOutcome {
 /// The tape starts at `tape_len` zeroed cells (30_000 matches the other
 /// backends), and `stdin` feeds `getchar` until it's exhausted (then EOF).
 ///
-/// On a host whose CPU doesn't match the payload's architecture this
-/// returns [`LoadError::ArchMismatch`] — the caller decides whether to
-/// verify emission only or to reach for QEMU.
+/// Because a flat payload has no architecture header, callers that know its
+/// target should check [`can_execute_in_memory`] before invoking it.
 pub fn run_with_host(
     bin: &[u8],
     tape_len: usize,
@@ -260,8 +259,8 @@ pub fn run(bin: &[u8], stdin: &[u8]) -> Result<RawRunOutcome, LoadError> {
     run_with_host(bin, 30_000, stdin)
 }
 
-// The entry pointer types per host architecture. Only the matching one is
-// compiled; the mismatch arm reports ArchMismatch.
+// The entry pointer type is selected for the host architecture. The flat
+// payload itself has no metadata that could identify a mismatched target.
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -290,8 +289,8 @@ pub unsafe fn invoke(
     tape_ptr: *mut u8,
     tape_len: usize,
     vtable: *const HostVTable,
-) -> i32 {
-    unsafe { invoke_entry(bin, tape_ptr, tape_len, vtable).unwrap_or(-99) }
+) -> Result<i32, LoadError> {
+    unsafe { invoke_entry(bin, tape_ptr, tape_len, vtable) }
 }
 
 /// Maps writable memory, copies the payload, switches it to read/execute,
@@ -308,11 +307,6 @@ unsafe fn invoke_entry(
     tape_len: usize,
     vtable: *const HostVTable,
 ) -> Result<i32, LoadError> {
-    if !arch_matches(bin) {
-        return Err(LoadError::ArchMismatch {
-            expected: expected_arch_name(),
-        });
-    }
     let region = unsafe { map_writable(bin.len()).map_err(LoadError::Mapping)? };
     unsafe {
         core::ptr::copy_nonoverlapping(bin.as_ptr(), region, bin.len());
@@ -338,37 +332,6 @@ unsafe fn invoke_entry(
     Err(LoadError::Mapping(
         "this platform cannot map executable memory".to_string(),
     ))
-}
-
-/// Whether the payload's build arch equals the host arch. The caller
-/// knows which target it compiled for; the check is derived from the
-/// payload's architecture-specific entry prologue is *not* reliable, so
-/// this simply reports the host build and the caller compares — except
-/// we can't know the payload's arch from bytes alone (flat, headerless),
-/// so callers pass the target they compiled for. Kept here as the single
-/// place the host arch name is decided.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn arch_matches(_bin: &[u8]) -> bool {
-    // The caller compiled with --target raw-<arch>; the comparison is done
-    // by `run_in_memory_checked` in terms of target names, so this hook
-    // always permits here (the cfg'd RawEntry type IS the host ABI).
-    true
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn expected_arch_name() -> &'static str {
-    #[cfg(target_arch = "x86_64")]
-    {
-        "x86_64"
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        "aarch64"
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        "unsupported"
-    }
 }
 
 // ---- per-OS writable mappings and W^X transitions ----
@@ -592,10 +555,21 @@ unsafe fn clear_icache(base: *mut u8, len: usize) -> Result<(), String> {
 unsafe fn clear_icache(base: *mut u8, len: usize) -> Result<(), String> {
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
+    }
+    unsafe { flush_instruction_cache(GetCurrentProcess(), base as *const c_void, len) }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+unsafe fn flush_instruction_cache(
+    process: *mut c_void,
+    base: *const c_void,
+    len: usize,
+) -> Result<(), String> {
+    unsafe extern "system" {
         fn FlushInstructionCache(process: *mut c_void, base: *const c_void, size: usize) -> i32;
     }
     unsafe {
-        if FlushInstructionCache(GetCurrentProcess(), base as *const c_void, len) == 0 {
+        if FlushInstructionCache(process, base, len) == 0 {
             return Err(format!(
                 "FlushInstructionCache failed: {}",
                 std::io::Error::last_os_error()
@@ -622,6 +596,58 @@ pub fn can_execute_in_memory(target_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_hooks_cover_success_failure_and_growth_paths() {
+        let mut host = HostCallbacks::new(131_072, b"Z");
+        let vtable = host.vtable();
+        let ctx = vtable.ctx;
+
+        assert_eq!(unsafe { (vtable.putchar)(ctx, b'A') }, 0);
+        host.fail_putchar = Some(-7);
+        assert_eq!(unsafe { (vtable.putchar)(ctx, b'B') }, -7);
+        assert_eq!(host.stdout, b"A");
+
+        let mut byte = 0;
+        host.fail_getchar = Some(-8);
+        assert_eq!(unsafe { (vtable.getchar)(ctx, &mut byte) }, -8);
+        assert_eq!(byte, 0);
+        assert_eq!(unsafe { (vtable.getchar)(ctx, &mut byte) }, 0);
+        assert_eq!(byte, b'Z');
+        assert_eq!(unsafe { (vtable.getchar)(ctx, &mut byte) }, 1);
+        assert_eq!(byte, b'Z');
+
+        let mut new_ptr = core::ptr::null_mut();
+        let mut new_len = 0;
+        let old_ptr = host.tape.as_mut_ptr();
+        assert_eq!(
+            unsafe { (vtable.grow_tape)(ctx, old_ptr, 65_536, 1, &mut new_ptr, &mut new_len,) },
+            0
+        );
+        assert_eq!(new_ptr, old_ptr);
+        assert_eq!(new_len, host.tape.len());
+
+        host.fail_grow = Some(-9);
+        assert_eq!(
+            unsafe {
+                (vtable.grow_tape)(ctx, old_ptr, host.tape.len(), 1, &mut new_ptr, &mut new_len)
+            },
+            -9
+        );
+        assert_eq!(
+            unsafe {
+                (vtable.grow_tape)(
+                    ctx,
+                    old_ptr,
+                    host.tape.len(),
+                    HOST_TAPE_LIMIT + 1,
+                    &mut new_ptr,
+                    &mut new_len,
+                )
+            },
+            2
+        );
+    }
 
     #[test]
     fn vtable_layout_matches_the_codegen_constants() {
@@ -667,6 +693,19 @@ mod tests {
         assert_eq!(x86, cfg!(target_arch = "x86_64"));
         assert!(!can_execute_in_memory("raw-mips"), "unknown target");
         assert!(!can_execute_in_memory("linux-x86_64"), "not a raw target");
+    }
+
+    #[test]
+    fn compile_and_run_skips_a_foreign_arch() {
+        let foreign_target = if cfg!(target_arch = "x86_64") {
+            "raw-aarch64"
+        } else {
+            "raw-x86_64"
+        };
+        assert!(
+            compile_and_run("", foreign_target, crate::codegen::RawMode::HostVTable, b"",)
+                .is_none()
+        );
     }
 
     /// Compiles `source` for `target_name` and runs it in memory if the
@@ -767,9 +806,6 @@ mod tests {
 
     #[test]
     fn host_io_failure_returns_status_3() {
-        if !can_execute_in_memory(HOST_ARCH_TARGET) {
-            return;
-        }
         let target = crate::target::Target::from_name(HOST_ARCH_TARGET).unwrap();
         let ops = bfc::optimize::optimize(bfc::parser::parse("+.+.+.").unwrap());
         let mut module =
@@ -790,6 +826,39 @@ mod tests {
         .expect("run");
         assert_eq!(status, 3, "host I/O failure must map to status 3");
         assert_eq!(host.stdout, b"", "failed output must not be recorded");
+    }
+
+    #[test]
+    fn invoke_runs_payload_and_propagates_load_errors() {
+        let target = crate::target::Target::from_name(HOST_ARCH_TARGET).unwrap();
+        let ops = bfc::optimize::optimize(bfc::parser::parse("+.").unwrap());
+        let mut module =
+            crate::codegen::emit(&ops, target, Some(crate::codegen::RawMode::HostVTable));
+        let (bin, _) = crate::obj::raw::build(&mut module, target.arch);
+        let mut host = HostCallbacks::new(30_000, b"");
+        let vtable = host.vtable();
+
+        assert_eq!(
+            unsafe { invoke(&bin, host.tape.as_mut_ptr(), host.tape.len(), &vtable) },
+            Ok(0)
+        );
+        assert_eq!(host.stdout, &[1]);
+        assert!(unsafe { invoke(&[], host.tape.as_mut_ptr(), host.tape.len(), &vtable) }.is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn executable_mapping_errors_are_returned() {
+        assert!(unsafe { map_writable(0) }.is_err());
+        assert!(unsafe { make_executable(core::ptr::dangling_mut::<u8>(), 1) }.is_err());
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    #[test]
+    fn instruction_cache_flush_errors_are_returned() {
+        let error = unsafe { flush_instruction_cache(core::ptr::null_mut(), core::ptr::null(), 0) }
+            .unwrap_err();
+        assert!(error.contains("FlushInstructionCache failed"));
     }
 
     #[test]

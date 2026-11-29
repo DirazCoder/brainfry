@@ -40,6 +40,8 @@ Loads a raw bfnative .bin payload and runs it in memory:
 /// borrows as raw pointers) and the process streams.
 struct StreamHost {
     tape: Vec<u8>,
+    input: Box<dyn Read>,
+    output: Box<dyn Write>,
 }
 
 impl StreamHost {
@@ -63,17 +65,18 @@ macro_rules! define_raw_hook {
     };
 }
 
-define_raw_hook!(stream_putchar(_ctx: *mut c_void, byte: u8) -> i32 {
-    let mut out = std::io::stdout().lock();
-    if out.write_all(&[byte]).is_err() || out.flush().is_err() {
+define_raw_hook!(stream_putchar(ctx: *mut c_void, byte: u8) -> i32 {
+    let host = unsafe { &mut *(ctx as *mut StreamHost) };
+    if host.output.write_all(&[byte]).is_err() || host.output.flush().is_err() {
         return -1;
     }
     0
 });
 
-define_raw_hook!(stream_getchar(_ctx: *mut c_void, out_byte: *mut u8) -> i32 {
+define_raw_hook!(stream_getchar(ctx: *mut c_void, out_byte: *mut u8) -> i32 {
+    let host = unsafe { &mut *(ctx as *mut StreamHost) };
     let mut buf = [0u8; 1];
-    match std::io::stdin().lock().read(&mut buf) {
+    match host.input.read(&mut buf) {
         Ok(0) => 1,
         Ok(_) => {
             unsafe { *out_byte = buf[0] };
@@ -137,9 +140,18 @@ fn main() -> ExitCode {
 
     let mut host: Box<StreamHost> = Box::new(StreamHost {
         tape: vec![0; 30_000],
+        input: Box::new(std::io::stdin()),
+        output: Box::new(std::io::stdout()),
     });
     let vtable = host.vtable();
-    let status = unsafe { rawabi::invoke(&bin, host.tape.as_mut_ptr(), host.tape.len(), &vtable) };
+    let status =
+        match unsafe { rawabi::invoke(&bin, host.tape.as_mut_ptr(), host.tape.len(), &vtable) } {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("couldn't execute payload: {error:?}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     if print_status {
         println!("{status}");
@@ -163,5 +175,156 @@ fn main() -> ExitCode {
             eprintln!("runtime error: unexpected payload status {other}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io;
+    use std::rc::Rc;
+
+    struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingWriter {
+        fail_write: bool,
+        fail_flush: bool,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail_write {
+                Err(io::Error::other("write failed"))
+            } else {
+                Ok(bytes.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                Err(io::Error::other("flush failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+
+    fn host(input: impl Read + 'static, output: impl Write + 'static) -> Box<StreamHost> {
+        Box::new(StreamHost {
+            tape: vec![0; 30_000],
+            input: Box::new(input),
+            output: Box::new(output),
+        })
+    }
+
+    #[test]
+    fn stream_callbacks_handle_bytes_eof_and_io_errors() {
+        let captured = Rc::new(RefCell::new(Vec::new()));
+        let mut output_host = host(
+            io::Cursor::new(Vec::<u8>::new()),
+            SharedWriter(captured.clone()),
+        );
+        let output_table = output_host.vtable();
+        assert_eq!(unsafe { (output_table.putchar)(output_table.ctx, b'A') }, 0);
+        assert_eq!(*captured.borrow(), b"A");
+
+        let mut failed_write = host(
+            io::Cursor::new(Vec::<u8>::new()),
+            FailingWriter {
+                fail_write: true,
+                fail_flush: false,
+            },
+        );
+        let table = failed_write.vtable();
+        assert_eq!(unsafe { (table.putchar)(table.ctx, b'B') }, -1);
+
+        let mut failed_flush = host(
+            io::Cursor::new(Vec::<u8>::new()),
+            FailingWriter {
+                fail_write: false,
+                fail_flush: true,
+            },
+        );
+        let table = failed_flush.vtable();
+        assert_eq!(unsafe { (table.putchar)(table.ctx, b'C') }, -1);
+
+        let mut input_host = host(io::Cursor::new(b"Z".to_vec()), io::sink());
+        let table = input_host.vtable();
+        let mut byte = 0;
+        assert_eq!(unsafe { (table.getchar)(table.ctx, &mut byte) }, 0);
+        assert_eq!(byte, b'Z');
+        assert_eq!(unsafe { (table.getchar)(table.ctx, &mut byte) }, 1);
+        assert_eq!(byte, b'Z');
+
+        let mut failed_read = host(FailingReader, io::sink());
+        let table = failed_read.vtable();
+        assert_eq!(unsafe { (table.getchar)(table.ctx, &mut byte) }, -1);
+    }
+
+    #[test]
+    fn stream_growth_handles_resize_reuse_and_limit() {
+        let mut host = host(io::empty(), io::sink());
+        let table = host.vtable();
+        let old_ptr = host.tape.as_mut_ptr();
+        let mut new_ptr = core::ptr::null_mut();
+        let mut new_len = 0;
+
+        assert_eq!(
+            unsafe {
+                (table.grow_tape)(
+                    table.ctx,
+                    old_ptr,
+                    host.tape.len(),
+                    40_001,
+                    &mut new_ptr,
+                    &mut new_len,
+                )
+            },
+            0
+        );
+        assert!(new_len >= 40_001);
+        assert_eq!(new_ptr, host.tape.as_mut_ptr());
+
+        host.tape.resize(131_072, 0);
+        let old_ptr = host.tape.as_mut_ptr();
+        assert_eq!(
+            unsafe { (table.grow_tape)(table.ctx, old_ptr, 65_536, 1, &mut new_ptr, &mut new_len) },
+            0
+        );
+        assert_eq!(new_len, 131_072);
+
+        assert_eq!(
+            unsafe {
+                (table.grow_tape)(
+                    table.ctx,
+                    old_ptr,
+                    65_536,
+                    rawabi::HOST_TAPE_LIMIT + 1,
+                    &mut new_ptr,
+                    &mut new_len,
+                )
+            },
+            2
+        );
     }
 }
