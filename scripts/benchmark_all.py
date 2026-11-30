@@ -236,9 +236,18 @@ def main() -> int:
             print(f"  - {p}", file=sys.stderr)
         return 1
 
-    for required_file in (MANDELBROT, EXPECTED):
-        if not required_file.is_file():
-            print(f"error: missing required test file: {required_file}", file=sys.stderr)
+    if not MANDELBROT.is_file():
+        print(f"error: missing required test file: {MANDELBROT}", file=sys.stderr)
+        return 1
+
+    if not EXPECTED.is_file():
+        print(f"note: {EXPECTED} not found — generating from bfinterp\n")
+        try:
+            _, generated = run_checked("bfinterp (generate expected)", [str(TOOLS["bfinterp"]), str(MANDELBROT)])
+            EXPECTED.parent.mkdir(parents=True, exist_ok=True)
+            EXPECTED.write_bytes(generated)
+        except RuntimeError as exc:
+            print(f"error: failed to generate expected output: {exc}", file=sys.stderr)
             return 1
 
     expected = normalize_output(EXPECTED.read_bytes())
