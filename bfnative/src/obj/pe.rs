@@ -86,12 +86,10 @@ const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
 // The whole of .text (entry stub + translated program + runtime + error
 // paths) is one continuous, unreturning stretch with a single fixed-size
 // frame that's never torn down -- see emit_entry_windows's "nothing ever
-// changes sp again" comment -- so one RUNTIME_FUNCTION covers all of
-// .text. Its packed-unwind-data form only has an 11-bit function-length
-// field (max ~8KB of code, in 4-byte units), which real generated programs
-// can exceed (e.g. mandelbrot), so this uses the full .xdata form instead
-// (18-bit function length, effectively no practical ceiling) rather than
-// packed unwind data.
+// changes sp again" comment. The full .xdata form has an 18-bit function
+// length (in 4-byte units), so large .text sections are described as
+// adjacent function fragments: the first carries the prolog, and later
+// fragments use a phantom prolog to reuse its unwind codes.
 //
 // Unwind codes: alloc_s (000iiiii, "sub sp,sp,i*16") covers our fixed
 // 64-byte (4 * 16) frame, since the dynamic SP realignment that used to
@@ -104,6 +102,11 @@ const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
 // ("sub sp, sp, #64" -- see that function's comment).
 const ARM64_ENTRY_FRAME_BYTES: u32 = 64;
 const UNWIND_CODE_END: u8 = 0xE4;
+const UNWIND_CODE_END_CHAINED: u8 = 0xE5;
+const ARM64_XDATA_MAX_FUNCTION_WORDS: u64 = (1 << 18) - 1;
+const ARM64_XDATA_MAX_FUNCTION_BYTES: u64 = ARM64_XDATA_MAX_FUNCTION_WORDS * 4;
+const RUNTIME_FUNCTION_ENTRY_SIZE: u64 = 8;
+const XDATA_SIZE: u64 = 8;
 
 const fn alloc_s_unwind_code(frame_bytes: u32) -> u8 {
     assert!(
@@ -203,15 +206,25 @@ pub fn build(module: &mut Module, arch: Arch) -> (Vec<u8>, Layout) {
     let reloc_fileoff = align_up(idata_fileoff + idata_raw, FILE_ALIGN);
 
     // ---- .pdata layout (ARM64 only) ----
-    // RUNTIME_FUNCTION (8 bytes: BeginAddress RVA, UnwindData RVA) followed
-    // immediately by its .xdata unwind-info blob (two words: header, then
-    // one word of unwind codes -- see the ARM64_ENTRY_FRAME_BYTES/alloc_s_unwind_code
-    // comment above). Both live in the same section for simplicity; nothing
-    // requires them to be split into separate .pdata/.xdata sections.
+    // The runtime-function table comes first, followed by one .xdata blob
+    // per function fragment. A fragment's length is limited by the
+    // 18-bit Function Length field in its .xdata header.
     let pdata_rva = reloc_rva + align_up(reloc_vsize, SECTION_ALIGN);
-    const RUNTIME_FUNCTION_SIZE: u64 = 8;
-    const XDATA_SIZE: u64 = 8; // header word + one unwind-code word
-    let pdata_vsize = RUNTIME_FUNCTION_SIZE + XDATA_SIZE;
+    let mut arm64_fragments = Vec::new();
+    if arch == Arch::Aarch64 {
+        assert!(
+            text_vsize.is_multiple_of(4),
+            ".text size must be a multiple of 4 for ARM64 instruction alignment"
+        );
+        let mut start = 0;
+        while start < text_vsize {
+            let end = (start + ARM64_XDATA_MAX_FUNCTION_BYTES).min(text_vsize);
+            arm64_fragments.push((start, end));
+            start = end;
+        }
+    }
+    let pdata_entries_size = arm64_fragments.len() as u64 * RUNTIME_FUNCTION_ENTRY_SIZE;
+    let pdata_vsize = pdata_entries_size + arm64_fragments.len() as u64 * XDATA_SIZE;
     let pdata_raw = align_up(pdata_vsize, FILE_ALIGN);
     let pdata_fileoff = align_up(reloc_fileoff + reloc_raw, FILE_ALIGN);
 
@@ -334,7 +347,7 @@ pub fn build(module: &mut Module, arch: Arch) -> (Vec<u8>, Layout) {
     dirs[DIR_IAT] = idata_rva | ((8 * (symbols.len() as u64 + 1)) << 32);
     dirs[DIR_BASERELOC] = reloc_rva | (RELOC_BLOCK_SIZE << 32);
     if arch == Arch::Aarch64 {
-        dirs[DIR_EXCEPTION] = pdata_rva | (RUNTIME_FUNCTION_SIZE << 32);
+        dirs[DIR_EXCEPTION] = pdata_rva | (pdata_entries_size << 32);
     }
     for dir in dirs {
         out.extend_from_slice(&dir.to_le_bytes());
@@ -466,58 +479,49 @@ pub fn build(module: &mut Module, arch: Arch) -> (Vec<u8>, Layout) {
         out.push(0);
     }
 
-    // .pdata contents (ARM64 only): one RUNTIME_FUNCTION entry covering the
-    // whole of .text, pointing at a one-word .xdata unwind-info blob. See
-    // the ARM64_ENTRY_FRAME_BYTES/alloc_s_unwind_code/DIR_EXCEPTION comment above for
-    // why this exists and why the full .xdata form (not packed unwind
-    // data) is used.
+    // .pdata contents (ARM64 only): ordered RUNTIME_FUNCTION entries,
+    // followed by .xdata blobs. Secondary fragments use end_c before the
+    // original prolog codes so unwinding chains through the first fragment.
     if arch == Arch::Aarch64 {
         debug_assert_eq!(out.len() as u64, pdata_fileoff);
-        let xdata_rva = pdata_rva + RUNTIME_FUNCTION_SIZE;
-        out.extend_from_slice(&(SECTION_RVA as u32).to_le_bytes()); // BeginAddress
-        out.extend_from_slice(&(xdata_rva as u32).to_le_bytes()); // UnwindData -> .xdata
+        for (index, &(start, _)) in arm64_fragments.iter().enumerate() {
+            let xdata_rva = pdata_rva + pdata_entries_size + index as u64 * XDATA_SIZE;
+            out.extend_from_slice(&((SECTION_RVA + start) as u32).to_le_bytes()); // BeginAddress
+            out.extend_from_slice(&(xdata_rva as u32).to_le_bytes()); // UnwindData -> .xdata
+        }
+        debug_assert_eq!(out.len() as u64, pdata_fileoff + pdata_entries_size);
 
-        // .xdata header: Function Length (18 bits, in 4-byte units) | Vers
-        // (2 bits, 0) | X (1 bit, 0: no exception handler) | E (1 bit, 0:
-        // epilogue scopes follow, but Epilog Count is 0 so none do) |
-        // Epilog Count (5 bits, 0) | Code Words (5 bits, 1).
-        assert!(
-            text_vsize.is_multiple_of(4),
-            ".text size must be a multiple of 4 for ARM64 instruction alignment"
-        );
-        let function_length = text_vsize / 4;
-        assert!(
-            function_length < (1 << 18),
-            ".text exceeds the 18-bit .xdata Function Length field (~1 MiB) -- \
-             would need multiple .pdata/.xdata records to describe a program this large"
-        );
-        let code_words: u32 = 1;
-        let epilog_count: u32 = 0;
-        let e_bit: u32 = 0;
-        let x_bit: u32 = 0;
-        let vers: u32 = 0;
-        let xdata_header = (code_words << 27)
-            | (epilog_count << 22)
-            | (e_bit << 21)
-            | (x_bit << 20)
-            | (vers << 18)
-            | (function_length as u32);
-        out.extend_from_slice(&xdata_header.to_le_bytes());
+        for &(start, end) in &arm64_fragments {
+            let function_length = (end - start) / 4;
+            debug_assert!(function_length <= ARM64_XDATA_MAX_FUNCTION_WORDS);
 
-        // Unwind codes, byte-stream order, packed into one little-endian
-        // word: alloc_s (sub sp,sp,#64) then end. 2 bytes of zero padding
-        // fill out the word (padding bytes are unused/ignored).
-        let code_bytes = [
-            alloc_s_unwind_code(ARM64_ENTRY_FRAME_BYTES),
-            UNWIND_CODE_END,
-            0,
-            0,
-        ];
-        out.extend_from_slice(&code_bytes);
-        debug_assert_eq!(
-            out.len() as u64,
-            pdata_fileoff + RUNTIME_FUNCTION_SIZE + XDATA_SIZE
-        );
+            // .xdata header: Function Length (18 bits, in 4-byte units) |
+            // Vers (2 bits, 0) | X (1 bit, 0) | E (1 bit, 0) | Epilog
+            // Count (5 bits, 0) | Code Words (5 bits, 1).
+            let xdata_header = (1 << 27) | function_length as u32;
+            out.extend_from_slice(&xdata_header.to_le_bytes());
+
+            // The first fragment describes the actual prolog. Later
+            // fragments use a phantom prolog: end_c chains to the copied
+            // prolog unwind codes, followed by end.
+            let code_bytes = if start == 0 {
+                [
+                    alloc_s_unwind_code(ARM64_ENTRY_FRAME_BYTES),
+                    UNWIND_CODE_END,
+                    0,
+                    0,
+                ]
+            } else {
+                [
+                    UNWIND_CODE_END_CHAINED,
+                    alloc_s_unwind_code(ARM64_ENTRY_FRAME_BYTES),
+                    UNWIND_CODE_END,
+                    0,
+                ]
+            };
+            out.extend_from_slice(&code_bytes);
+        }
+        debug_assert_eq!(out.len() as u64, pdata_fileoff + pdata_vsize);
 
         while (out.len() as u64) < pdata_fileoff + pdata_raw {
             out.push(0);
@@ -987,6 +991,82 @@ mod tests {
             codes[1], UNWIND_CODE_END,
             "sequence must terminate with end (0xE4)"
         );
+    }
+
+    #[test]
+    fn arm64_large_text_uses_chained_unwind_fragments() {
+        let mut module = Module {
+            code: vec![0; ARM64_XDATA_MAX_FUNCTION_BYTES as usize],
+            labels: Vec::new(),
+            fixups: Vec::new(),
+            rodata: Vec::new(),
+            spans: Vec::new(),
+        };
+        let (bytes, _) = build(&mut module, Arch::Aarch64);
+
+        let exc_dir = u64::from_le_bytes(
+            bytes[DIRS_OFF + DIR_EXCEPTION * 8..DIRS_OFF + DIR_EXCEPTION * 8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let (pdata_rva, pdata_size) = ((exc_dir & 0xFFFF_FFFF) as u32, (exc_dir >> 32) as u32);
+        assert_eq!(pdata_size, 2 * RUNTIME_FUNCTION_ENTRY_SIZE as u32);
+
+        let section = 0x148 + 3 * 40;
+        let pdata_vsize =
+            u32::from_le_bytes(bytes[section + 8..section + 12].try_into().unwrap()) as u64;
+        let pdata_section_rva =
+            u32::from_le_bytes(bytes[section + 12..section + 16].try_into().unwrap()) as u64;
+        let pdata_file_off =
+            u32::from_le_bytes(bytes[section + 20..section + 24].try_into().unwrap()) as u64;
+        assert_eq!(pdata_section_rva, pdata_rva as u64);
+        assert_eq!(pdata_vsize, 2 * (RUNTIME_FUNCTION_ENTRY_SIZE + XDATA_SIZE));
+
+        let expected_lengths = [ARM64_XDATA_MAX_FUNCTION_WORDS, 1];
+        for (index, expected_length) in expected_lengths.into_iter().enumerate() {
+            let record = pdata_file_off as usize + index * RUNTIME_FUNCTION_ENTRY_SIZE as usize;
+            let begin_rva =
+                u32::from_le_bytes(bytes[record..record + 4].try_into().unwrap()) as u64;
+            let unwind_rva =
+                u32::from_le_bytes(bytes[record + 4..record + 8].try_into().unwrap()) as u64;
+            assert_eq!(
+                begin_rva,
+                SECTION_RVA + index as u64 * ARM64_XDATA_MAX_FUNCTION_BYTES
+            );
+            assert_eq!(
+                unwind_rva,
+                pdata_rva as u64 + 2 * RUNTIME_FUNCTION_ENTRY_SIZE + index as u64 * XDATA_SIZE
+            );
+
+            let xdata = (pdata_file_off + unwind_rva - pdata_rva as u64) as usize;
+            let header = u32::from_le_bytes(bytes[xdata..xdata + 4].try_into().unwrap());
+            assert_eq!(header & 0x3_FFFF, expected_length as u32);
+            assert_eq!((header >> 22) & 0x1F, 0, "no epilog scopes");
+            assert_eq!(header >> 27, 1, "one unwind-code word");
+
+            let codes = &bytes[xdata + 4..xdata + 8];
+            if index == 0 {
+                assert_eq!(
+                    codes,
+                    &[
+                        alloc_s_unwind_code(ARM64_ENTRY_FRAME_BYTES),
+                        UNWIND_CODE_END,
+                        0,
+                        0
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    codes,
+                    &[
+                        UNWIND_CODE_END_CHAINED,
+                        alloc_s_unwind_code(ARM64_ENTRY_FRAME_BYTES),
+                        UNWIND_CODE_END,
+                        0
+                    ]
+                );
+            }
+        }
     }
 
     #[test]
