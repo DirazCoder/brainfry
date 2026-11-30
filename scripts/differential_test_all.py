@@ -1056,6 +1056,59 @@ def run_emulated_bfrun(
         return run_cmd([emulator, binary, str(bfry)], stdin)
 
 
+# Examples skipped by --examples unless --include-heavy-examples is given.
+# Measured with bfjit on empty stdin, the fastest lane: each of these was
+# still running after 2 s (37 of them, including small programs like
+# echo.bf that read stdin in a loop) or took over 300 ms (3 more). Every
+# lane waits out its own 600 s timeout on a program that doesn't finish, so
+# these kept the full run past GitHub's 6 h job limit. The other 92
+# examples finish in under 300 ms.
+HEAVY_EXAMPLES = frozenset(
+    {
+        "196-commented.bf",
+        "196.bf",
+        "atoi.bf",
+        "bench/long.bf",
+        "busy-beaver-overflow.bf",
+        "cat-2.bf",
+        "compiler/bfc.bf",
+        "counter.bf",
+        "echo.bf",
+        "gameoflife.bf",
+        "interpreter/bfi.bf",
+        "interpreter/cgbfi.bf",
+        "interpreter/dbfi.bf",
+        "interpreter/ha.bf",
+        "lost-kingdom.bf",
+        "mandelbrot/mandelbrot-extreme.bf",
+        "mandelbrot/mandelbrot-huge.bf",
+        "mandelbrot/mandelbrot-opt.bf",
+        "mandelbrot/mandelbrot-tiny.bf",
+        "mandelbrot/mandelbrot-titannic.bf",
+        "mandelbrot/mandelbrot.bf",
+        "math/abc.bf",
+        "math/e.bf",
+        "math/factor.bf",
+        "math/fib.bf",
+        "math/impeccable.bf",
+        "math/pi-digits.bf",
+        "math/prime-double.bf",
+        "math/prime.bf",
+        "math/random.bf",
+        "math/thuemorse.bf",
+        "quine/bertram/t.bf",
+        "quine/bertram/u.bf",
+        "rot13.bf",
+        "rpn.bf",
+        "si.bf",
+        "sisihi.bf",
+        "sort/bubblesort-2.bf",
+        "sort/sort.bf",
+        "utm.bf",
+    }
+)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo_root", nargs="?", default=str(DEFAULT_ROOT))
@@ -1078,7 +1131,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--examples",
         action="store_true",
-        help="also run every .bf file under examples/ with empty stdin",
+        help="also run the .bf files under examples/ with empty stdin "
+        "(HEAVY_EXAMPLES are skipped unless --include-heavy-examples)",
+    )
+    parser.add_argument(
+        "--include-heavy-examples",
+        action="store_true",
+        help="with --examples, also run the slow or long-running examples",
     )
     args = parser.parse_args(argv)
 
@@ -1166,6 +1225,17 @@ def main(argv: list[str] | None = None) -> int:
             if not example_files:
                 print(f"no .bf files found under {examples_path}", file=sys.stderr)
                 return 1
+            if not args.include_heavy_examples:
+                kept = [
+                    path
+                    for path in example_files
+                    if path.relative_to(examples_path).as_posix() not in HEAVY_EXAMPLES
+                ]
+                print(
+                    f"note: skipping {len(example_files) - len(kept)} heavy examples "
+                    "(--include-heavy-examples runs them)\n"
+                )
+                example_files = kept
             corpus.extend(
                 (
                     f"examples/{path.relative_to(examples_path).as_posix()}",
