@@ -34,7 +34,9 @@ use crate::target::{Os, Target};
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
+#[cfg(target_os = "windows")]
 const R8: u8 = 8;
+#[cfg(target_os = "windows")]
 const R9: u8 = 9;
 const RBX: u8 = 3;
 const RSP: u8 = 4;

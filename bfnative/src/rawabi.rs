@@ -46,14 +46,14 @@ pub struct HostVTable {
 pub type PutcharHook = unsafe extern "sysv64" fn(*mut c_void, u8) -> i32;
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
 pub type PutcharHook = unsafe extern "C" fn(*mut c_void, u8) -> i32;
-#[cfg(not(any(target_arch = "x86_64", target_os = "windows")))]
+#[cfg(not(target_arch = "x86_64"))]
 pub type PutcharHook = unsafe extern "C" fn(*mut c_void, u8) -> i32;
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
 pub type GetcharHook = unsafe extern "sysv64" fn(*mut c_void, *mut u8) -> i32;
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
 pub type GetcharHook = unsafe extern "C" fn(*mut c_void, *mut u8) -> i32;
-#[cfg(not(any(target_arch = "x86_64", target_os = "windows")))]
+#[cfg(not(target_arch = "x86_64"))]
 pub type GetcharHook = unsafe extern "C" fn(*mut c_void, *mut u8) -> i32;
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
@@ -62,7 +62,7 @@ pub type GrowTapeHook =
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
 pub type GrowTapeHook =
     unsafe extern "C" fn(*mut c_void, *mut u8, usize, usize, *mut *mut u8, *mut usize) -> i32;
-#[cfg(not(any(target_arch = "x86_64", target_os = "windows")))]
+#[cfg(not(target_arch = "x86_64"))]
 pub type GrowTapeHook =
     unsafe extern "C" fn(*mut c_void, *mut u8, usize, usize, *mut *mut u8, *mut usize) -> i32;
 
