@@ -1,0 +1,106 @@
+name: benchmark
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1" # every Monday at 03:00 UTC
+
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_name: linux-x86_64
+
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-26.04-arm
+            archive_name: linux-arm64
+
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+            archive_name: macos-x86_64
+
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive_name: macos-arm64
+
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_name: windows-x86_64
+
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            archive_name: windows-arm64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: build
+        shell: bash
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p bfc -p bfrun -p bfnative -p bfinterp -p bfjit -p bfwasm -p bfjs -p bf2c
+
+      - name: stage binaries
+        shell: bash
+        run: |
+          EXE=""
+          [[ "${{ matrix.target }}" == *windows* ]] && EXE=".exe"
+          SRC="target/${{ matrix.target }}/release"
+          mkdir -p target/release
+          for bin in bfc bfrun bfnative bfinterp bfjit bfwasm bfjs bf2c; do
+            cp "$SRC/$bin$EXE" "target/release/$bin$EXE"
+          done
+
+      - name: codesign bfjit for JIT entitlement (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release"
+          cat > /tmp/bfjit.entitlements <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>com.apple.security.cs.allow-jit</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --sign - --options runtime --entitlements /tmp/bfjit.entitlements --force "$BIN/bfjit"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+
+      - name: run benchmark
+        shell: bash
+        run: |
+          python3 scripts/benchmark_all.py . | tee benchmark-${{ matrix.archive_name }}.txt
+
+      - name: write job summary
+        shell: bash
+        run: |
+          echo "## Benchmark results — ${{ matrix.archive_name }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          cat benchmark-${{ matrix.archive_name }}.txt >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: benchmark-${{ matrix.archive_name }}
+          path: benchmark-${{ matrix.archive_name }}.txt
+          retention-days: 90
