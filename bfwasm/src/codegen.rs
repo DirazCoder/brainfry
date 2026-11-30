@@ -149,6 +149,10 @@ const FN_HELPER_START: u32 = 6;
 /// splitting a straight-line block does not change program state.
 const MAX_OPS_PER_FUNCTION: usize = 64;
 
+/// Keep structured control-flow depth bounded for engines whose compilers
+/// struggle to optimize deeply nested loops in a single function.
+const MAX_LOOP_NESTING: usize = 32;
+
 /// Type-section slot for `(i32) -> ()`, which is `proc_exit`'s signature.
 const TYPE_EXIT: u32 = 2;
 const TYPE_HELPER: u32 = 3;
@@ -187,7 +191,7 @@ pub fn compile(ops: &[Op]) -> Vec<u8> {
     let loops = match_loops(ops);
     let mut body = Body::new();
     let mut helpers = Vec::new();
-    body.emit_block(ops, &loops, 0, ops.len(), &mut helpers);
+    body.emit_block(ops, &loops, 0, ops.len(), 0, &mut helpers);
     body.finish();
 
     let mut module = Vec::new();
@@ -465,6 +469,7 @@ impl Body {
         loops: &[LoopSpan],
         start: usize,
         end: usize,
+        loop_depth: usize,
         helpers: &mut Vec<Vec<u8>>,
     ) {
         let mut ranges = Vec::new();
@@ -488,22 +493,15 @@ impl Body {
         if ranges.len() > MAX_OPS_PER_FUNCTION {
             for chunk in ranges.chunks(MAX_OPS_PER_FUNCTION) {
                 let mut helper = Body::new_helper();
-                helper.emit_range(ops, loops, chunk[0].0, chunk[chunk.len() - 1].1, helpers);
+                helper.emit_range(ops, loops, chunk[0].0, chunk[chunk.len() - 1].1, 0, helpers);
                 helper.code.push(OP_LOCAL_GET);
                 uleb(&mut helper.code, 0);
                 helper.finish();
 
-                let function_index = FN_HELPER_START + helpers.len() as u32;
-                helpers.push(helper.code);
-                self.code.push(OP_LOCAL_GET);
-                uleb(&mut self.code, 0);
-                self.code.push(OP_CALL);
-                uleb(&mut self.code, function_index as u64);
-                self.code.push(OP_LOCAL_SET);
-                uleb(&mut self.code, 0);
+                self.call_helper(helper, helpers);
             }
         } else {
-            self.emit_range(ops, loops, start, end, helpers);
+            self.emit_range(ops, loops, start, end, loop_depth, helpers);
         }
     }
 
@@ -513,6 +511,7 @@ impl Body {
         loops: &[LoopSpan],
         start: usize,
         end: usize,
+        loop_depth: usize,
         helpers: &mut Vec<Vec<u8>>,
     ) {
         let mut i = start;
@@ -523,7 +522,7 @@ impl Body {
                         .iter()
                         .find(|s| s.open == i)
                         .expect("match_loops covers every JumpIfZero");
-                    self.emit_loop(ops, loops, span.open + 1, span.close, helpers);
+                    self.emit_loop(ops, loops, span.open + 1, span.close, loop_depth, helpers);
                     i = span.close + 1;
                 }
                 Op::JumpIfNonZero { .. } => {
@@ -560,8 +559,19 @@ impl Body {
         loops: &[LoopSpan],
         start: usize,
         end: usize,
+        loop_depth: usize,
         helpers: &mut Vec<Vec<u8>>,
     ) {
+        if loop_depth >= MAX_LOOP_NESTING {
+            let mut helper = Body::new_helper();
+            helper.emit_loop(ops, loops, start, end, 0, helpers);
+            helper.code.push(OP_LOCAL_GET);
+            uleb(&mut helper.code, 0);
+            helper.finish();
+            self.call_helper(helper, helpers);
+            return;
+        }
+
         self.code.push(OP_BLOCK);
         self.code.push(BLOCKTYPE_EMPTY);
         self.code.push(OP_LOOP);
@@ -572,7 +582,7 @@ impl Body {
         self.code.push(OP_BR_IF);
         uleb(&mut self.code, 1); // depth 1: the enclosing block ($exit) — branching there skips past its `end`
 
-        self.emit_block(ops, loops, start, end, helpers);
+        self.emit_block(ops, loops, start, end, loop_depth + 1, helpers);
 
         self.load_cell();
         self.code.push(OP_BR_IF);
@@ -580,6 +590,17 @@ impl Body {
 
         self.code.push(OP_END); // loop
         self.code.push(OP_END); // block
+    }
+
+    fn call_helper(&mut self, helper: Body, helpers: &mut Vec<Vec<u8>>) {
+        let function_index = FN_HELPER_START + helpers.len() as u32;
+        helpers.push(helper.code);
+        self.code.push(OP_LOCAL_GET);
+        uleb(&mut self.code, 0);
+        self.code.push(OP_CALL);
+        uleb(&mut self.code, function_index as u64);
+        self.code.push(OP_LOCAL_SET);
+        uleb(&mut self.code, 0);
     }
 
     fn emit_op(&mut self, op: &Op) {
@@ -1082,6 +1103,14 @@ mod tests {
     /// decodes opcodes this backend's codegen actually emits — not a
     /// general wasm decoder.
     fn opens_close(code: &[u8]) -> i32 {
+        control_depth(code).0
+    }
+
+    fn max_control_depth(code: &[u8]) -> i32 {
+        control_depth(code).1
+    }
+
+    fn control_depth(code: &[u8]) -> (i32, i32) {
         // Skip the locals-declaration prefix `emit_block`'s caller always
         // starts past: count-of-groups, then (count, valtype) per group.
         let mut i = 0;
@@ -1092,16 +1121,19 @@ mod tests {
         }
 
         let mut depth = 0;
+        let mut max_depth = 0;
         while i < code.len() {
             let op = code[i];
             i += 1;
             match op {
                 OP_BLOCK | OP_LOOP => {
                     depth += 1;
+                    max_depth = max_depth.max(depth);
                     i += 1; // blocktype byte
                 }
                 OPCODE_IF => {
                     depth += 1;
+                    max_depth = max_depth.max(depth);
                     i += 1; // blocktype byte
                 }
                 OP_END => depth -= 1,
@@ -1118,7 +1150,7 @@ mod tests {
                 OP_MEMORY_SIZE | OP_MEMORY_GROW => {
                     i += 1; // memory index byte
                 }
-                OP_UNREACHABLE | OP_I32_EQZ | OP_I32_NE | OP_I32_LT_S | OP_I32_GT_S
+                OP_UNREACHABLE | OP_DROP | OP_I32_EQZ | OP_I32_NE | OP_I32_LT_S | OP_I32_GT_S
                 | OP_I32_GE_U | OP_I32_ADD | OP_I32_SUB | OP_I32_MUL | OP_I32_DIV_U => {
                     // no operands
                 }
@@ -1129,7 +1161,7 @@ mod tests {
                 ),
             }
         }
-        depth
+        (depth, max_depth)
     }
 
     /// Advances `*i` past one ULEB128 value, returning it. Only used by
@@ -1199,7 +1231,7 @@ mod tests {
             let ops = bfc::optimize::optimize(bfc::parser::parse(source).unwrap());
             let loops = match_loops(&ops);
             let mut body = Body::new();
-            body.emit_block(&ops, &loops, 0, ops.len(), &mut Vec::new());
+            body.emit_block(&ops, &loops, 0, ops.len(), 0, &mut Vec::new());
             body.finish();
             assert_eq!(
                 opens_close(&body.code),
@@ -1239,7 +1271,7 @@ mod tests {
         let loops = match_loops(&ops);
         assert_eq!(loops.len(), 1);
         let mut body = Body::new();
-        body.emit_block(&ops, &loops, 0, ops.len(), &mut Vec::new());
+        body.emit_block(&ops, &loops, 0, ops.len(), 0, &mut Vec::new());
         body.finish();
         assert_eq!(
             opens_close(&body.code),
@@ -1259,7 +1291,7 @@ mod tests {
         let loops = match_loops(&ops);
         assert_eq!(loops.len(), 2);
         let mut body = Body::new();
-        body.emit_block(&ops, &loops, 0, ops.len(), &mut Vec::new());
+        body.emit_block(&ops, &loops, 0, ops.len(), 0, &mut Vec::new());
         body.finish();
         assert_eq!(opens_close(&body.code), -1);
     }
@@ -1367,7 +1399,7 @@ mod tests {
         // the defensive statement of that invariant.
         let ops = [Op::JumpIfNonZero { target: 0 }];
         let mut body = Body::new();
-        body.emit_block(&ops, &[], 0, ops.len(), &mut Vec::new());
+        body.emit_block(&ops, &[], 0, ops.len(), 0, &mut Vec::new());
     }
 
     #[test]
@@ -1407,7 +1439,40 @@ mod tests {
         );
     }
 
-    fn wasm_code_body_sizes(module: &[u8]) -> Vec<usize> {
+    #[test]
+    fn deeply_nested_loops_are_split_across_bounded_functions() {
+        let depth = MAX_LOOP_NESTING * 8 + 2;
+        let mut ops = Vec::with_capacity(depth * 2 + 1);
+        for _ in 0..depth {
+            ops.push(Op::JumpIfZero { target: 0 });
+        }
+        ops.push(Op::Add(1));
+        for open in (0..depth).rev() {
+            let close = ops.len();
+            ops.push(Op::JumpIfNonZero {
+                target: open as u32,
+            });
+            ops[open] = Op::JumpIfZero {
+                target: close as u32,
+            };
+        }
+
+        let module = compile(&ops);
+        let bodies = wasm_code_bodies(&module);
+        assert!(bodies.len() > 3, "expected helpers for nested loops");
+        assert!(
+            bodies
+                .iter()
+                .all(|body| max_control_depth(body) <= (MAX_LOOP_NESTING * 2) as i32),
+            "a generated function exceeded the structured control-flow limit"
+        );
+        assert!(
+            bodies.iter().all(|body| opens_close(body) == -1),
+            "a generated function has unbalanced control flow"
+        );
+    }
+
+    fn wasm_code_bodies(module: &[u8]) -> Vec<&[u8]> {
         let mut offset = 8;
         while offset < module.len() {
             let section_id = module[offset];
@@ -1415,17 +1480,24 @@ mod tests {
             let section_size = read_uleb(module, &mut offset) as usize;
             if section_id == SECTION_CODE {
                 let body_count = read_uleb(module, &mut offset);
-                let mut sizes = Vec::with_capacity(body_count as usize);
+                let mut bodies = Vec::with_capacity(body_count as usize);
                 for _ in 0..body_count {
                     let body_size = read_uleb(module, &mut offset) as usize;
-                    sizes.push(body_size);
+                    bodies.push(&module[offset..offset + body_size]);
                     offset += body_size;
                 }
-                return sizes;
+                return bodies;
             }
             offset += section_size;
         }
         panic!("module is missing its code section");
+    }
+
+    fn wasm_code_body_sizes(module: &[u8]) -> Vec<usize> {
+        wasm_code_bodies(module)
+            .iter()
+            .map(|body| body.len())
+            .collect()
     }
 
     #[test]
