@@ -639,6 +639,25 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_that_opens_an_oversized_loop_body_splits_without_a_pending_chunk() {
+        // The outer body starts directly with the inner loop, so when that
+        // body is split the oversized item has no earlier ops queued behind
+        // it. Both loops end up in functions of their own.
+        let source = format!("+[[{}-]-]", ".+".repeat(2 * MAX_INLINE_OPS));
+        let c = compiled(&source);
+        let main_body = c.split("int main(void)").nth(1).expect("main body");
+        assert!(!main_body.contains("while"), "a loop stayed in main");
+        let loop_functions = c
+            .split("static void bf_part")
+            .filter(|f| f.contains("while (*p != 0) {"))
+            .count();
+        assert!(
+            loop_functions >= 2,
+            "only {loop_functions} loop function(s)"
+        );
+    }
+
+    #[test]
     fn ir_ops_lower_to_the_documented_statements() {
         let c = compile(
             &[
