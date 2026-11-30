@@ -769,9 +769,10 @@ class BrowserHarness:
         self.http_root.cleanup()
 
 
-# Above this, one giant main() makes cc -O1/-O2 effectively never finish
-# (examples/asciiart/text.bf: 13 MB of C, -O0 takes ~30s, -O1 over 200s).
-# Correctness is all this lane checks, so compile such files unoptimized.
+# bf2c already splits big programs into functions, but the largest examples
+# (asciiart/text.bf, lost-kingdom.bf) are still 10-20 MB of C: -O2 takes
+# one to two minutes each. This lane only checks correctness, so above this
+# size compile unoptimized and keep CI time down.
 HUGE_C_BYTES = 4 * 1024 * 1024
 
 

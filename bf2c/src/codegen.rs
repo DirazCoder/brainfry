@@ -125,8 +125,16 @@ pub fn compile(ops: &[Op], source_name: &str) -> String {
     // underflow guards that reference it.
     let uses_die = uses_grow || ops.iter().any(needs_die);
 
+    // The body is generated first because emitting it may outline pieces
+    // into functions, and those definitions must precede `main`.
+    let mut outlined = Outlined::default();
+    let mut body = String::new();
+    emit_block(&mut body, ops, &loops, &mut outlined, 0, ops.len(), 1);
+
     out.push_str(&header(ops, source_name, uses_grow, uses_die));
-    emit_block(&mut out, ops, &loops, 0, ops.len(), 1);
+    out.push_str(&outlined.defs);
+    out.push_str(MAIN_OPEN);
+    out.push_str(&body);
     out.push_str(FOOTER);
 
     out
@@ -244,8 +252,12 @@ static void grow(size_t need)
 "#,
         );
     }
-    h.push_str(
-        r#"int main(void)
+    h
+}
+
+/// `main`'s opening: stdio setup and the tape allocation. Kept apart from
+/// the prelude so outlined `bf_part` functions can be emitted between them.
+const MAIN_OPEN: &str = r#"int main(void)
 {
     /* Windows opens stdio in text mode: '\n' written through putchar or
      * fprintf reaches the pipe as CR LF (0D 0A) and reads fold CR LF to
@@ -267,10 +279,7 @@ static void grow(size_t need)
     tape_len = TAPE_INITIAL;
     p = tape;
 
-"#,
-    );
-    h
-}
+"#;
 
 const FOOTER: &str = r#"
     fflush(stdout);
@@ -284,6 +293,95 @@ const FOOTER: &str = r#"
 /// leading spaces, and the host `cc` never finished compiling it.
 const MAX_INDENT_DEPTH: usize = 8;
 
+/// Longest run of ops emitted into one C function. gcc and clang spend
+/// super-linear time (and gigabytes) on a single function with hundreds of
+/// thousands of statements: `examples/lost-kingdom.bf` was 425k lines in
+/// `main` and got OOM-killed at `-O0`. Anything bigger is cut into
+/// `bf_part` functions. Small programs stay inline, byte-for-byte as before.
+const MAX_INLINE_OPS: usize = 2000;
+
+/// Function definitions pulled out of `main`. Every definition is pushed
+/// after the ones it calls, so no forward declarations are needed.
+#[derive(Default)]
+struct Outlined {
+    defs: String,
+    next_id: usize,
+}
+
+impl Outlined {
+    /// Wraps whatever `fill` writes in a new `static void bf_partN(void)`
+    /// and leaves a call to it in `out`. State lives in file-scope statics,
+    /// so the call needs no arguments.
+    fn outline(&mut self, out: &mut String, pad: &str, fill: impl FnOnce(&mut String, &mut Self)) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut body = String::new();
+        fill(&mut body, self);
+        self.defs
+            .push_str(&format!("static void bf_part{id}(void)\n{{\n{body}}}\n\n"));
+        out.push_str(&format!("{pad}bf_part{id}();\n"));
+    }
+}
+
+/// Index just past the item starting at `i`: the op itself, or the whole
+/// loop when `i` opens one.
+fn item_end(ops: &[Op], loops: &[LoopSpan], i: usize) -> usize {
+    match &ops[i] {
+        Op::JumpIfZero { .. } => {
+            loops
+                .iter()
+                .find(|s| s.open == i)
+                .expect("JumpIfZero with no matching close in range")
+                .close
+                + 1
+        }
+        _ => i + 1,
+    }
+}
+
+/// Emits a range too big for one function as a sequence of calls. Items
+/// are packed into chunks of at most `MAX_INLINE_OPS`; a single loop larger
+/// than that gets a function of its own whose body is split again.
+fn emit_split(
+    out: &mut String,
+    ops: &[Op],
+    loops: &[LoopSpan],
+    outlined: &mut Outlined,
+    start: usize,
+    end: usize,
+    depth: usize,
+) {
+    let pad = "    ".repeat(depth.min(MAX_INDENT_DEPTH));
+    let mut chunk_start = start;
+    let mut i = start;
+    while i < end {
+        let next = item_end(ops, loops, i);
+        if next - chunk_start > MAX_INLINE_OPS && i > chunk_start {
+            let (a, b) = (chunk_start, i);
+            outlined.outline(out, &pad, |body, o| {
+                emit_block(body, ops, loops, o, a, b, 1)
+            });
+            chunk_start = i;
+        }
+        if next - i > MAX_INLINE_OPS {
+            // Only a loop can be this big. Keep the `while` in the new
+            // function and let emit_block split its body.
+            outlined.outline(out, &pad, |body, o| {
+                body.push_str("    while (*p != 0) {\n");
+                emit_block(body, ops, loops, o, i + 1, next - 1, 2);
+                body.push_str("    }\n");
+            });
+            chunk_start = next;
+        }
+        i = next;
+    }
+    if chunk_start < end {
+        outlined.outline(out, &pad, |body, o| {
+            emit_block(body, ops, loops, o, chunk_start, end, 1);
+        });
+    }
+}
+
 /// Emits `ops[start..end)` at `depth` levels of indentation (4 spaces in
 /// C style, capped at `MAX_INDENT_DEPTH`), recursing into loop bodies.
 /// Same walk as `bfjs`'s `emit_block`.
@@ -291,10 +389,15 @@ fn emit_block(
     out: &mut String,
     ops: &[Op],
     loops: &[LoopSpan],
+    outlined: &mut Outlined,
     start: usize,
     end: usize,
     depth: usize,
 ) {
+    if end - start > MAX_INLINE_OPS {
+        emit_split(out, ops, loops, outlined, start, end, depth);
+        return;
+    }
     let pad = "    ".repeat(depth.min(MAX_INDENT_DEPTH));
     let mut i = start;
     while i < end {
@@ -305,7 +408,7 @@ fn emit_block(
                     .find(|s| s.open == i)
                     .expect("JumpIfZero with no matching close in range");
                 out.push_str(&format!("{pad}while (*p != 0) {{\n"));
-                emit_block(out, ops, loops, i + 1, span.close, depth + 1);
+                emit_block(out, ops, loops, outlined, i + 1, span.close, depth + 1);
                 out.push_str(&format!("{pad}}}\n"));
                 i = span.close + 1;
             }
@@ -500,6 +603,39 @@ mod tests {
         // width check above proves nothing.
         let loops = c.matches("while (*p != 0) {").count();
         assert!(loops > 2 * MAX_INDENT_DEPTH, "only {loops} loops survived");
+    }
+
+    #[test]
+    fn big_programs_are_split_into_functions_and_small_ones_are_not() {
+        // `.` never folds into its neighbours, so this stays thousands of ops.
+        let big = ".+".repeat(MAX_INLINE_OPS);
+        let c = compiled(&big);
+        let main_body = c.split("int main(void)").nth(1).expect("main body");
+        assert!(c.contains("static void bf_part0(void)"), "no part emitted");
+        assert!(main_body.contains("bf_part0();"));
+        assert!(
+            !main_body.contains("putchar(*p)"),
+            "ops left inline in main"
+        );
+
+        let small = compiled(".+.+.+");
+        assert!(!small.contains("bf_part"), "small program was split");
+    }
+
+    #[test]
+    fn an_oversized_loop_gets_its_own_function_with_a_split_body() {
+        // Start with `+` so the optimizer can't prove the loop dead.
+        let source = format!("+[{}-]", ".+".repeat(2 * MAX_INLINE_OPS));
+        let c = compiled(&source);
+        let main_body = c.split("int main(void)").nth(1).expect("main body");
+        assert!(!main_body.contains("while"), "loop stayed in main");
+        // The loop's own function holds the `while` and only calls parts.
+        let wrapper = c
+            .split("static void bf_part")
+            .find(|f| f.contains("while (*p != 0) {"))
+            .expect("a function holding the loop");
+        assert!(wrapper.contains("bf_part"), "loop body was not split");
+        assert!(!wrapper.contains("putchar(*p)"));
     }
 
     #[test]
@@ -821,7 +957,15 @@ mod tests {
         // loudly rather than silently emit unbalanced C.
         let mut out = String::new();
         let ops = [Op::JumpIfNonZero { target: 0 }];
-        emit_block(&mut out, &ops, &[], 0, ops.len(), 0);
+        emit_block(
+            &mut out,
+            &ops,
+            &[],
+            &mut Outlined::default(),
+            0,
+            ops.len(),
+            0,
+        );
     }
 
     #[test]
