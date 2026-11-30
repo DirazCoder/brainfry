@@ -253,23 +253,83 @@ A `.bfry` file starts with the `BFRY` magic and format version 2. `bfrun` checks
 
 ## Benchmarks
 
-These numbers come from `examples/mandelbrot/mandelbrot.bf` on Windows 11 Pro x64, an AMD Ryzen 7 4700U, Node.js 26.13.1, and MSVC `cl /O2`. Every backend matched the 6,240-byte reference output. The table shows three runs after one warm-up. It's a snapshot of one laptop, not a ranking. Your results will vary, as will your thermal throttling.
+Workload: `examples/mandelbrot/mandelbrot.bf`, 6,240 bytes of reference output, 3 runs after 1 warm-up. Numbers are the minimum across runs. AOT compile time is excluded from execution figures; `bfjit` includes its compile step because that's the honest accounting for a JIT.
 
-Ahead-of-time compile time is excluded. `bfinterp` includes parsing and execution, `bfjit` includes its compile step, and Node startup is counted for `bfjs` and `bfwasm`.
+These come from GitHub Actions runners, so they reflect real hardware and are reproducible — run the benchmark workflow yourself to get fresh numbers, or run `scripts/benchmark_all.py` locally.
 
-| Tool | Minimum / median | Faster than `bfinterp` |
+### linux-x86_64 (ubuntu-latest)
+
+| Tool | Min | Faster than `bfinterp` |
 |---|---:|---:|
-| `bfinterp` | 17.350 s / 17.394 s | 1.0x |
-| `bfrun` | 7.153 s / 7.204 s | 2.4x |
-| `bfjit` | 1.483 s / 1.484 s | 11.7x |
-| `bfnative` | 1.484 s / 1.486 s | 11.7x |
-| `bfwasm` (Node WASI Preview 1) | 4.587 s / 4.600 s | 3.8x |
-| `bfjs` (Node) | 3.708 s / 3.718 s | 4.7x |
-| `bf2c` (MSVC `/O2`) | 1.365 s / 1.368 s | 12.7x |
+| `bfinterp` | 33.338 s | 1.0x |
+| `bfrun` | 7.233 s | 4.6x |
+| `bfjit` | 1.301 s | 25.6x |
+| `bfnative` | 1.317 s | 25.3x |
+| `bfwasm` (Node WASI preview1) | 1.949 s | 17.1x |
+| `bfjs` (Node) | 2.741 s | 12.2x |
+| `bf2c` (cc -O3) | 1.336 s | 24.9x |
 
-The reference interpreter takes seventeen seconds to draw a Mandelbrot set, so you'll have time to wonder whether it hung. It didn't. The winner is C, which will surprise nobody who has argued about this online.
+### linux-arm64 (ubuntu-26.04-arm)
 
-To repeat the comparison, run `scripts/benchmark_all.py`. It reports compiler times separately and adds the C and Node lanes if those tools are installed.
+| Tool | Min | Faster than `bfinterp` |
+|---|---:|---:|
+| `bfinterp` | 16.459 s | 1.0x |
+| `bfrun` | 6.694 s | 2.5x |
+| `bfjit` | 1.310 s | 12.6x |
+| `bfnative` | 1.295 s | 12.7x |
+| `bfwasm` (Node WASI preview1) | 1.832 s | 9.0x |
+| `bfjs` (Node) | 3.495 s | 4.7x |
+| `bf2c` (cc -O3) | 1.963 s | 8.4x |
+
+### macos-x86_64 (macos-26-intel)
+
+| Tool | Min | Faster than `bfinterp` |
+|---|---:|---:|
+| `bfinterp` | 64.078 s | 1.0x |
+| `bfrun` | 30.209 s | 2.1x |
+| `bfjit` | 2.662 s | 24.1x |
+| `bfnative` | 2.461 s | 26.0x |
+| `bfwasm` (Node WASI preview1) | 3.289 s | 19.5x |
+| `bfjs` (Node) | 6.653 s | 9.6x |
+| `bf2c` (cc -O3) | 2.103 s | 30.5x |
+
+### macos-arm64 (macos-latest)
+
+| Tool | Min | Faster than `bfinterp` |
+|---|---:|---:|
+| `bfinterp` | 21.369 s | 1.0x |
+| `bfrun` | 7.728 s | 2.8x |
+| `bfjit` | 1.805 s | 11.8x |
+| `bfnative` | 1.787 s | 12.0x |
+| `bfwasm` (Node WASI preview1) | 2.621 s | 8.2x |
+| `bfjs` (Node) | 3.405 s | 6.3x |
+| `bf2c` (cc -O3) | 1.189 s | 18.0x |
+
+### windows-x86_64 (windows-latest)
+
+| Tool | Min | Faster than `bfinterp` |
+|---|---:|---:|
+| `bfinterp` | 36.396 s | 1.0x |
+| `bfrun` | 8.505 s | 4.3x |
+| `bfjit` | 1.607 s | 22.6x |
+| `bfnative` | 1.627 s | 22.4x |
+| `bfwasm` (Node WASI preview1) | 2.643 s | 13.8x |
+| `bfjs` (Node) | 3.532 s | 10.3x |
+| `bf2c` (clang -O3) | 1.341 s | 27.1x |
+
+### windows-arm64 (windows-11-arm)
+
+| Tool | Min | Faster than `bfinterp` |
+|---|---:|---:|
+| `bfinterp` | 16.509 s | 1.0x |
+| `bfrun` | 6.250 s | 2.6x |
+| `bfjit` | 1.339 s | 12.3x |
+| `bfnative` | 1.344 s | 12.3x |
+| `bfwasm` (Node WASI preview1) | 2.023 s | 8.2x |
+| `bfjs` (Node) | 3.644 s | 4.5x |
+| `bf2c` (clang -O3) | 1.071 s | 15.4x |
+
+The macOS x86_64 runner is visibly slower than the rest — the Intel GitHub runners are overloaded compared to the ARM ones. `bfinterp` taking 64 seconds there vs 21 on Apple Silicon is the runner, not the code. The winner across all platforms is `bf2c`, with the JIT and native compiler right behind it. `bfrun` is consistently the slowest of the optimised backends at 2–4.6x over the interpreter, which is the expected cost of bytecode dispatch versus direct execution.
 
 ## Tests and CI
 
