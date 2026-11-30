@@ -121,6 +121,14 @@ fn compiles_and_writes_a_loadable_bfry_file() {
     assert_eq!(bytes[4], bfformat::FORMAT_VERSION);
     let program = bfformat::Program::read_from(&bytes[..]).expect("loading compiled program");
     assert!(!program.ops.is_empty());
+
+    let mut round_trip = Vec::new();
+    program
+        .write_to(&mut round_trip)
+        .expect("serializing loaded program");
+    let round_tripped =
+        bfformat::Program::read_from(&round_trip[..]).expect("loading serialized program");
+    assert_eq!(round_tripped.ops, program.ops);
 }
 
 #[test]

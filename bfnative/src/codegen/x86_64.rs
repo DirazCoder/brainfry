@@ -34,6 +34,8 @@ use crate::target::{Os, Target};
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
+const R8: u8 = 8;
+const R9: u8 = 9;
 const RBX: u8 = 3;
 const RSP: u8 = 4;
 const RBP: u8 = 5;
@@ -939,7 +941,7 @@ fn emit_grow_common(e: &mut Emitter, rt: &Rt, commit: &dyn Fn(&mut Emitter, u32)
 /// `mmap`: the caller owns the tape buffer, and growth hands it back
 /// through the vtable.
 fn emit_entry_raw(e: &mut Emitter, rt: &Rt) {
-    e.span("entry (raw-x86_64, SysV): save callee-saved, seed tape from rdi/rsi, park vtable rdx");
+    e.span("entry (raw-x86_64): save callee-saved, seed tape from host ABI arguments");
     let _ = rt;
     // SysV function entry: rsp % 16 == 8 (return address pushed). Six
     // callee-saved pushes keep that parity, so one padding push makes
@@ -956,9 +958,18 @@ fn emit_entry_raw(e: &mut Emitter, rt: &Rt) {
     // Commit register plan: r15 = vtable (may be null in freestanding
     // mode; the freestanding lowering never reads it), r13 = base = the
     // caller's tape_ptr, r14 = end = base + tape_len, r12 = cell = base.
-    mov64(e, R15, RDX); // r15 = vtable
-    mov64(e, BASE, RDI); // r13 = tape base
-    lea(e, END, RSI, RDI); // r14 = tape_ptr + tape_len
+    #[cfg(target_os = "windows")]
+    {
+        mov64(e, R15, R8); // r15 = vtable
+        mov64(e, BASE, RCX); // r13 = tape base
+        lea(e, END, RDX, RCX); // r14 = tape_ptr + tape_len
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        mov64(e, R15, RDX); // r15 = vtable
+        mov64(e, BASE, RDI); // r13 = tape base
+        lea(e, END, RSI, RDI); // r14 = tape_ptr + tape_len
+    }
     mov64(e, CELL, BASE); // r12 = base
 }
 
@@ -988,18 +999,32 @@ fn emit_raw_epilogue(e: &mut Emitter) {
 }
 
 /// Loads `rdi = ctx` from the vtable: `mov rdi, [r15]`.
+#[cfg(not(target_os = "windows"))]
 fn load_ctx_rdi(e: &mut Emitter) {
+    #[cfg(not(target_os = "windows"))]
     mov_r64_r64m_disp8(e, RDI, R15, VTABLE_OFF_CTX as u8);
 }
 
 /// `.` through the vtable: `putchar(ctx, *cell)`. Nonzero return → err_io.
 fn emit_output_vtable(e: &mut Emitter, rt: &Rt) {
     e.span("Output: putchar(ctx, [r12]) via [r15+8]; nonzero → err_io");
-    load_ctx_rdi(e); // rdi = ctx
-    movzx_al_cell(e); // al = *cell (rax zero-extended)
-    mov_r64_r64(e, RSI, RAX); // rsi = byte (as the u8 argument)
+    #[cfg(not(target_os = "windows"))]
+    {
+        load_ctx_rdi(e); // rdi = ctx
+        movzx_al_cell(e); // al = *cell (rax zero-extended)
+        mov_r64_r64(e, RSI, RAX); // rsi = byte (as the u8 argument)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        mov_r64_r64m_disp8(e, RCX, R15, VTABLE_OFF_CTX as u8);
+        movzx_al_cell(e);
+        mov_r64_r64(e, RDX, RAX);
+        sub64_imm32(e, RSP, 32);
+    }
     mov_r64_r64m_disp8(e, RAX, R15, VTABLE_OFF_PUTCHAR as u8); // rax = putchar
     call_rax(e);
+    #[cfg(target_os = "windows")]
+    add64_imm32(e, RSP, 32);
     test_eax(e);
     let ok = e.internal_label();
     jcc(e, CC_E, ok);
@@ -1011,10 +1036,21 @@ fn emit_output_vtable(e: &mut Emitter, rt: &Rt) {
 /// 1 (EOF, cell untouched), anything else → err_io.
 fn emit_input_vtable(e: &mut Emitter, rt: &Rt) {
     e.span("Input: getchar(ctx, &r12) via [r15+16]; 1 = EOF (cell untouched)");
-    load_ctx_rdi(e); // rdi = ctx
-    mov64(e, RSI, CELL); // rsi = &cell
+    #[cfg(not(target_os = "windows"))]
+    {
+        load_ctx_rdi(e); // rdi = ctx
+        mov64(e, RSI, CELL); // rsi = &cell
+    }
+    #[cfg(target_os = "windows")]
+    {
+        mov_r64_r64m_disp8(e, RCX, R15, VTABLE_OFF_CTX as u8);
+        mov64(e, RDX, CELL);
+        sub64_imm32(e, RSP, 32);
+    }
     mov_r64_r64m_disp8(e, RAX, R15, VTABLE_OFF_GETCHAR as u8); // rax = getchar
     call_rax(e);
+    #[cfg(target_os = "windows")]
+    add64_imm32(e, RSP, 32);
     cmp_rax_imm32(e, 0);
     let ok = e.internal_label();
     jcc(e, CC_E, ok); // 0: byte was written to *rsi
@@ -1098,14 +1134,13 @@ fn emit_grow_raw(e: &mut Emitter, rt: &Rt, backend: RuntimeCallBackend) {
     }
 }
 
-/// The vtable-mode grow body. Frame (rsp-relative, after `push rax`; the
-/// routine is entered by `call`, so on entry [rsp]=ret addr and after the
-/// push [rsp+0]=desired, [rsp+8]/[rsp+16] = out-params):
+/// The vtable-mode grow body. After saving the desired pointer, it reserves
+/// an ABI-specific call frame:
 ///
 /// ```text
-/// [rsp+0]  saved desired pointer (rax in/out contract)
-/// [rsp+8]  out_new_ptr qword
-/// [rsp+16] out_new_len qword
+/// SysV:     [rsp+0] out_new_ptr  [rsp+8] out_new_len
+/// Windows:  [rsp+0..32] shadow   [rsp+32] arg5       [rsp+40] arg6
+///           [rsp+48] out_new_ptr [rsp+56] out_new_len
 /// ```
 ///
 /// The payload computes no capacity policy — it passes
@@ -1125,35 +1160,68 @@ fn emit_grow_vtable(e: &mut Emitter, rt: &Rt) {
     // survive the move, both computed while r13 still holds the old base:
     //   rbx = desired - base   (the rax in/out contract)
     //   rbp = r12 - base       (the cell pointer's own offset)
-    // rbx and rbp are callee-saved in SysV, so the grow_tape call
-    // preserves them; both are dead outside this routine in raw mode.
+    // rbx and rbp are callee-saved in both x86-64 ABIs, and both are dead
+    // outside this routine in raw mode.
     mov64(e, RBX, RAX);
     sub64(e, RBX, BASE); // rbx = desired offset
     mov64(e, RBP, CELL);
     sub64(e, RBP, BASE); // rbp = cell offset
 
-    // Frame: push (8) + ret addr (8) + 16 bytes of out-params = 32, so
-    // rsp is 16-byte aligned at the `call` below exactly as SysV demands.
-    // Out-params at [rsp+0] / [rsp+8] after the sub.
+    // Frame: push (8) + ret addr (8) + ABI-specific call frame.
     push(e, RAX); // save desired
+    #[cfg(not(target_os = "windows"))]
     sub64_imm32(e, RSP, 16); // out_new_ptr @ +0, out_new_len @ +8
+    #[cfg(target_os = "windows")]
+    sub64_imm32(e, RSP, 64); // shadow @ 0..31; args @ 32..47; out @ 48..63
 
-    // rcx = min_needed = desired_off + 1 (the cell AT the offset must fit).
+    // min_needed = desired_off + 1 (the cell AT the offset must fit).
+    #[cfg(not(target_os = "windows"))]
     mov64(e, RCX, RBX);
+    #[cfg(target_os = "windows")]
+    mov64(e, R9, RBX);
+    #[cfg(not(target_os = "windows"))]
     add64_imm32(e, RCX, 1);
+    #[cfg(target_os = "windows")]
+    add64_imm32(e, R9, 1);
 
     // Zero the out-params so a failing host can't leave stale successes.
-    mov_qword_rsp(e, 0, 0);
-    mov_qword_rsp(e, 8, 0);
+    #[cfg(not(target_os = "windows"))]
+    {
+        mov_qword_rsp(e, 0, 0);
+        mov_qword_rsp(e, 8, 0);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        mov_qword_rsp(e, 48, 0);
+        mov_qword_rsp(e, 56, 0);
+        mov_qword_rsp(e, 32, 0); // arg 5 placeholder
+        mov_qword_rsp(e, 40, 0); // arg 6 placeholder
+    }
 
-    // Args: rdi = ctx, rsi = old_ptr, rdx = old_len, rcx = min_needed,
-    // r8 = &out_new_ptr, r9 = &out_new_len.
-    load_ctx_rdi(e);
-    mov64(e, RSI, BASE);
-    mov64(e, RDX, END);
-    sub64(e, RDX, BASE);
-    lea_r8_rsp(e, 0);
-    lea_r9_rsp(e, 8);
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Args: rdi=ctx, rsi=old_ptr, rdx=old_len, rcx=min_needed,
+        // r8=&out_new_ptr, r9=&out_new_len.
+        load_ctx_rdi(e);
+        mov64(e, RSI, BASE);
+        mov64(e, RDX, END);
+        sub64(e, RDX, BASE);
+        lea_r8_rsp(e, 0);
+        lea_r9_rsp(e, 8);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Args: rcx=ctx, rdx=old_ptr, r8=old_len, r9=min_needed,
+        // stack arg 5=&out_new_ptr, stack arg 6=&out_new_len.
+        mov_r64_r64m_disp8(e, RCX, R15, VTABLE_OFF_CTX as u8);
+        mov64(e, RDX, BASE);
+        mov64(e, R8, END);
+        sub64(e, R8, BASE);
+        e.bytes(&[0x48, 0x8D, 0x44, 0x24, 48]); // lea rax,[rsp+48]
+        e.bytes(&[0x48, 0x89, 0x44, 0x24, 32]); // mov [rsp+32],rax
+        e.bytes(&[0x48, 0x8D, 0x44, 0x24, 56]); // lea rax,[rsp+56]
+        e.bytes(&[0x48, 0x89, 0x44, 0x24, 40]); // mov [rsp+40],rax
+    }
     mov_r64_r64m_disp8(e, RAX, R15, VTABLE_OFF_GROW as u8); // rax = grow_tape
     call_rax(e);
 
@@ -1162,7 +1230,12 @@ fn emit_grow_vtable(e: &mut Emitter, rt: &Rt) {
     let fail = e.internal_label();
     jcc(e, CC_NE, fail);
     // new_len < min_needed → host lied → failure.
+    #[cfg(not(target_os = "windows"))]
     mov_r64_mrsp_r64(e, RAX, 8); // rax = out_new_len
+    #[cfg(target_os = "windows")]
+    mov_r64_mrsp_r64(e, RAX, 56); // rax = out_new_len
+    mov64(e, RCX, RBX);
+    add64_imm32(e, RCX, 1);
     cmp64(e, RAX, RCX);
     let fail2 = e.internal_label();
     jcc(e, CC_B, fail2);
@@ -1174,13 +1247,19 @@ fn emit_grow_vtable(e: &mut Emitter, rt: &Rt) {
     // desired_off (the in/out contract; MoveRight's `mov r12, rax` then
     // commits the moved pointer).
     mov64(e, RCX, RAX); // rcx = new_len
+    #[cfg(not(target_os = "windows"))]
     mov_r64_mrsp_r64(e, RAX, 0); // rax = out_new_ptr = new_base
+    #[cfg(target_os = "windows")]
+    mov_r64_mrsp_r64(e, RAX, 48); // rax = out_new_ptr = new_base
     mov64(e, BASE, RAX); // r13 = new base
     lea(e, END, RCX, BASE); // r14 = new_base + new_len
     lea(e, CELL, RBP, BASE); // r12 = new_base + cell_off
     lea(e, RAX, RBX, BASE); // rax = new_base + desired_off
 
+    #[cfg(not(target_os = "windows"))]
     add64_imm32(e, RSP, 16); // drop the out-params
+    #[cfg(target_os = "windows")]
+    add64_imm32(e, RSP, 64); // drop shadow, args, and out-params
     pop(e, RCX); // drop the saved desired (recomputed above)
     e.u8(0xC3); // ret
 
@@ -1188,12 +1267,18 @@ fn emit_grow_vtable(e: &mut Emitter, rt: &Rt) {
     // error entry.
     e.bind_here(fail);
     e.span("  grow: host returned nonzero status");
+    #[cfg(not(target_os = "windows"))]
     add64_imm32(e, RSP, 16);
+    #[cfg(target_os = "windows")]
+    add64_imm32(e, RSP, 64);
     pop(e, RCX);
     jmp(e, rt.err_grow);
     e.bind_here(fail2);
     e.span("  grow: out_new_len < min_needed");
+    #[cfg(not(target_os = "windows"))]
     add64_imm32(e, RSP, 16);
+    #[cfg(target_os = "windows")]
+    add64_imm32(e, RSP, 64);
     pop(e, RCX);
     jmp(e, rt.err_grow);
 }
@@ -1613,6 +1698,7 @@ fn ud2(e: &mut Emitter) {
 }
 
 /// `lea r8, [rsp + disp8]` — 4C 8D 44 24 ib.
+#[cfg(not(target_os = "windows"))]
 fn lea_r8_rsp(e: &mut Emitter, disp: u8) {
     e.bytes(&[0x4C, 0x8D, 0x44, 0x24, disp]);
 }

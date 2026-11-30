@@ -1423,7 +1423,7 @@ fn ldp_x29_x30_sp_64(e: &mut Emitter) {
 /// of 8) — F9400000 | (imm/8)<<10 | Rn<<5 | Rt. Unlike [`ldr_imm`], which
 /// is hard-wired to sp, this form addresses vtable fields through x22.
 fn ldr_base_imm(e: &mut Emitter, rt: u32, imm: u32, rn: u32) {
-    debug_assert!(imm.is_multiple_of(8) && imm / 8 < 4096);
+    assert!(imm.is_multiple_of(8) && imm / 8 < 4096);
     e.u32(0xF940_0000 | ((imm / 8) << 10) | (rn << 5) | rt);
 }
 

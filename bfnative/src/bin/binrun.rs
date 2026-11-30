@@ -57,8 +57,11 @@ impl StreamHost {
 
 macro_rules! define_raw_hook {
     ($name:ident($($arg:ident: $arg_type:ty),*) -> $return_type:ty $body:block) => {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
         unsafe extern "sysv64" fn $name($($arg: $arg_type),*) -> $return_type $body
+
+        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+        unsafe extern "C" fn $name($($arg: $arg_type),*) -> $return_type $body
 
         #[cfg(not(target_arch = "x86_64"))]
         unsafe extern "C" fn $name($($arg: $arg_type),*) -> $return_type $body

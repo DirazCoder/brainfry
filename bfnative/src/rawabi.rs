@@ -22,8 +22,8 @@ use core::ffi::c_void;
 
 /// The host interface a raw `.bin` payload calls through (Mode A). The
 /// payload receives `*const HostVTable` in `rdx` (x86-64) / `x2` (aarch64).
-/// Hooks use the raw payload's ABI: SysV64 on x86-64, including Windows,
-/// and the platform C ABI on aarch64.
+/// Hooks use the raw payload's ABI: the platform C ABI on Windows x86-64
+/// and AArch64, and SysV64 on other x86-64 hosts.
 ///
 /// All hooks return `i32`: `0` on success, and for `getchar` exactly `1`
 /// for EOF (with `*out_byte` untouched). Any other value is a host I/O
@@ -42,20 +42,27 @@ pub struct HostVTable {
     pub grow_tape: GrowTapeHook,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
 pub type PutcharHook = unsafe extern "sysv64" fn(*mut c_void, u8) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+pub type PutcharHook = unsafe extern "C" fn(*mut c_void, u8) -> i32;
+#[cfg(not(any(target_arch = "x86_64", target_os = "windows")))]
 pub type PutcharHook = unsafe extern "C" fn(*mut c_void, u8) -> i32;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
 pub type GetcharHook = unsafe extern "sysv64" fn(*mut c_void, *mut u8) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+pub type GetcharHook = unsafe extern "C" fn(*mut c_void, *mut u8) -> i32;
+#[cfg(not(any(target_arch = "x86_64", target_os = "windows")))]
 pub type GetcharHook = unsafe extern "C" fn(*mut c_void, *mut u8) -> i32;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
 pub type GrowTapeHook =
     unsafe extern "sysv64" fn(*mut c_void, *mut u8, usize, usize, *mut *mut u8, *mut usize) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+pub type GrowTapeHook =
+    unsafe extern "C" fn(*mut c_void, *mut u8, usize, usize, *mut *mut u8, *mut usize) -> i32;
+#[cfg(not(any(target_arch = "x86_64", target_os = "windows")))]
 pub type GrowTapeHook =
     unsafe extern "C" fn(*mut c_void, *mut u8, usize, usize, *mut *mut u8, *mut usize) -> i32;
 
@@ -127,8 +134,11 @@ fn round_gran(value: usize) -> usize {
 
 macro_rules! define_raw_hook {
     ($name:ident($($arg:ident: $arg_type:ty),*) -> $return_type:ty $body:block) => {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
         unsafe extern "sysv64" fn $name($($arg: $arg_type),*) -> $return_type $body
+
+        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+        unsafe extern "C" fn $name($($arg: $arg_type),*) -> $return_type $body
 
         #[cfg(not(target_arch = "x86_64"))]
         unsafe extern "C" fn $name($($arg: $arg_type),*) -> $return_type $body
@@ -261,12 +271,13 @@ pub fn run(bin: &[u8], stdin: &[u8]) -> Result<RawRunOutcome, LoadError> {
 
 // The entry pointer type is selected for the host architecture. The flat
 // payload itself has no metadata that could identify a mismatched target.
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos"),))]
 type RawEntry =
     unsafe extern "sysv64" fn(tape_ptr: *mut u8, tape_len: usize, vtable: *const HostVTable) -> i32;
+
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+type RawEntry =
+    unsafe extern "C" fn(tape_ptr: *mut u8, tape_len: usize, vtable: *const HostVTable) -> i32;
 
 #[cfg(all(
     target_arch = "aarch64",

@@ -66,6 +66,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -211,7 +212,14 @@ def normalize_bytes(data: bytes) -> bytes:
 
 def normalize_result(result: tuple[int, bytes, bytes]) -> tuple[int, bytes, bytes]:
     code, out, err = result
-    return code, normalize_bytes(out), normalize_bytes(err)
+    err = normalize_bytes(err)
+    err = re.sub(
+        rb"(?:[A-Za-z]:)?[^\r\n]*?(?:brainfry-diff-[^\\/:\r\n]+|bfwasm-browser-[^\\/:\r\n]+)"
+        rb"(?:[\\/][^:\r\n]*)?[\\/]p\.bf(?=:\d)",
+        b"<source>",
+        err,
+    )
+    return code, normalize_bytes(out), err
 
 
 def _probe(cmd: list[str], timeout: float = 60.0) -> bool:
@@ -729,7 +737,10 @@ class BrowserHarness:
             }""",
             {"input": list(stdin.encode("utf-8")), "useBytes": bool(stdin)},
         )
-        page.evaluate("url => import(url)", f"{self.http_url}{relative_dir}/p.js")
+        page.evaluate(
+            "url => import(url)",
+            f"{self.http_url}{relative_dir}/p.js?v={self._split_counter}",
+        )
         try:
             page.wait_for_function(
                 "typeof globalThis.__bfwasmExitCode === 'number'",

@@ -71,6 +71,7 @@ impl Op {
     /// Numeric tag used in the serialized bytecode. Kept separate from the
     /// enum's own discriminant so the on-disk format doesn't silently change
     /// if variants get reordered later.
+    #[inline]
     pub fn tag(&self) -> u8 {
         match self {
             Op::Add(_) => 0,
