@@ -261,75 +261,75 @@ These come from GitHub Actions runners, so they reflect real hardware and are re
 
 | Tool | Min | Faster than `bfinterp` |
 |---|---:|---:|
-| `bfinterp` | 33.338 s | 1.0x |
-| `bfrun` | 7.233 s | 4.6x |
-| `bfjit` | 1.301 s | 25.6x |
-| `bfnative` | 1.317 s | 25.3x |
-| `bfwasm` (Node WASI preview1) | 1.949 s | 17.1x |
-| `bfjs` (Node) | 2.741 s | 12.2x |
-| `bf2c` (cc -O3) | 1.336 s | 24.9x |
+| `bfinterp` | 19.841 s | 1.0x |
+| `bfrun` | 7.848 s | 2.5x |
+| `bfjit` | 1.918 s | 10.3x |
+| `bfnative` | 1.914 s | 10.4x |
+| `bfwasm` (Node WASI preview1) | 2.762 s | 7.2x |
+| `bfjs` (Node) | 4.377 s | 4.5x |
+| `bf2c` (cc -O3) | 2.281 s | 8.7x |
 
 ### linux-arm64 (ubuntu-26.04-arm)
 
 | Tool | Min | Faster than `bfinterp` |
 |---|---:|---:|
-| `bfinterp` | 16.459 s | 1.0x |
-| `bfrun` | 6.694 s | 2.5x |
-| `bfjit` | 1.310 s | 12.6x |
-| `bfnative` | 1.295 s | 12.7x |
-| `bfwasm` (Node WASI preview1) | 1.832 s | 9.0x |
-| `bfjs` (Node) | 3.495 s | 4.7x |
+| `bfinterp` | 16.473 s | 1.0x |
+| `bfrun` | 6.691 s | 2.5x |
+| `bfjit` | 1.311 s | 12.6x |
+| `bfnative` | 1.296 s | 12.7x |
+| `bfwasm` (Node WASI preview1) | 1.840 s | 9.0x |
+| `bfjs` (Node) | 3.502 s | 4.7x |
 | `bf2c` (cc -O3) | 1.963 s | 8.4x |
 
 ### macos-x86_64 (macos-26-intel)
 
 | Tool | Min | Faster than `bfinterp` |
 |---|---:|---:|
-| `bfinterp` | 64.078 s | 1.0x |
-| `bfrun` | 30.209 s | 2.1x |
-| `bfjit` | 2.662 s | 24.1x |
-| `bfnative` | 2.461 s | 26.0x |
-| `bfwasm` (Node WASI preview1) | 3.289 s | 19.5x |
-| `bfjs` (Node) | 6.653 s | 9.6x |
-| `bf2c` (cc -O3) | 2.103 s | 30.5x |
+| `bfinterp` | 65.038 s | 1.0x |
+| `bfrun` | 31.258 s | 2.1x |
+| `bfjit` | 2.497 s | 26.0x |
+| `bfnative` | 2.323 s | 28.0x |
+| `bfwasm` (Node WASI preview1) | 3.546 s | 18.3x |
+| `bfjs` (Node) | 7.257 s | 9.0x |
+| `bf2c` (cc -O3) | 2.221 s | 29.3x |
 
 ### macos-arm64 (macos-latest)
 
 | Tool | Min | Faster than `bfinterp` |
 |---|---:|---:|
-| `bfinterp` | 21.369 s | 1.0x |
-| `bfrun` | 7.728 s | 2.8x |
-| `bfjit` | 1.805 s | 11.8x |
-| `bfnative` | 1.787 s | 12.0x |
-| `bfwasm` (Node WASI preview1) | 2.621 s | 8.2x |
-| `bfjs` (Node) | 3.405 s | 6.3x |
-| `bf2c` (cc -O3) | 1.189 s | 18.0x |
+| `bfinterp` | 16.460 s | 1.0x |
+| `bfrun` | 7.104 s | 2.3x |
+| `bfjit` | 1.718 s | 9.6x |
+| `bfnative` | 1.711 s | 9.6x |
+| `bfwasm` (Node WASI preview1) | 2.115 s | 7.8x |
+| `bfjs` (Node) | 4.673 s | 3.5x |
+| `bf2c` (cc -O3) | 1.255 s | 13.1x |
 
 ### windows-x86_64 (windows-latest)
 
 | Tool | Min | Faster than `bfinterp` |
 |---|---:|---:|
-| `bfinterp` | 36.396 s | 1.0x |
-| `bfrun` | 8.505 s | 4.3x |
-| `bfjit` | 1.607 s | 22.6x |
-| `bfnative` | 1.627 s | 22.4x |
-| `bfwasm` (Node WASI preview1) | 2.643 s | 13.8x |
-| `bfjs` (Node) | 3.532 s | 10.3x |
-| `bf2c` (clang -O3) | 1.341 s | 27.1x |
+| `bfinterp` | 29.411 s | 1.0x |
+| `bfrun` | 6.539 s | 4.5x |
+| `bfjit` | 1.307 s | 22.5x |
+| `bfnative` | 1.299 s | 22.6x |
+| `bfwasm` (Node WASI preview1) | 2.008 s | 14.6x |
+| `bfjs` (Node) | 2.815 s | 10.4x |
+| `bf2c` (clang -O3) | 1.052 s | 28.0x |
 
 ### windows-arm64 (windows-11-arm)
 
 | Tool | Min | Faster than `bfinterp` |
 |---|---:|---:|
-| `bfinterp` | 16.509 s | 1.0x |
-| `bfrun` | 6.250 s | 2.6x |
-| `bfjit` | 1.339 s | 12.3x |
-| `bfnative` | 1.344 s | 12.3x |
-| `bfwasm` (Node WASI preview1) | 2.023 s | 8.2x |
-| `bfjs` (Node) | 3.644 s | 4.5x |
-| `bf2c` (clang -O3) | 1.071 s | 15.4x |
+| `bfinterp` | 16.500 s | 1.0x |
+| `bfrun` | 6.256 s | 2.6x |
+| `bfjit` | 1.343 s | 12.3x |
+| `bfnative` | 1.345 s | 12.3x |
+| `bfwasm` (Node WASI preview1) | 1.995 s | 8.3x |
+| `bfjs` (Node) | 3.667 s | 4.5x |
+| `bf2c` (clang -O3) | 1.070 s | 15.4x |
 
-The macOS x86_64 runner is visibly slower than the rest — the Intel GitHub runners are overloaded compared to the ARM ones. `bfinterp` taking 64 seconds there vs 21 on Apple Silicon is the runner, not the code. The winner across all platforms is `bf2c`, with the JIT and native compiler right behind it. `bfrun` is consistently the slowest of the optimised backends at 2–4.6x over the interpreter, which is the expected cost of bytecode dispatch versus direct execution.
+The macOS x86_64 runner is visibly slower than the rest — the Intel GitHub runners are overloaded compared to the ARM ones. `bfinterp` taking 65 seconds there vs 16 on Apple Silicon is the runner, not the code. `bfinterp` on windows-x86_64 is noisy too (29 s best, 38 s median), so its ratios there are the least trustworthy. `bf2c` is fastest on macOS and Windows, but on both Linux runners `bfjit` and `bfnative` finish ahead of the `cc -O3` build (1.9 s vs 2.3 s on x86_64, 1.3 s vs 2.0 s on arm64). `bfrun` is consistently the slowest of the optimised backends at 2–4.5x over the interpreter, which is the expected cost of bytecode dispatch versus direct execution.
 
 ## Tests and CI
 
