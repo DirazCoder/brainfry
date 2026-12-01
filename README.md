@@ -243,7 +243,9 @@ Every execution backend follows the same tape rules:
 
 `bfrun`, `bfinterp`, `bfjit`, `bfnative`, `bfwasm`, `bfjs`, and `bf2c` all use the parser and optimizer in `bfc`. Their execution engines and code generators are separate, which is the point: seven independent implementations that have to agree. `bfdbg` uses the parser but keeps raw instructions so source positions stay meaningful.
 
-The optimizer runs until nothing changes, which is more than you can say for most refactors. Its passes fold repeated instructions, zeroing loops, simple scans, and eligible linear loops. They also turn pointer movement into fixed-offset operations, merge constant stores, and drop operations whose results are already known. Jump targets get recalculated after the rewrites.
+The optimizer runs until nothing changes, which is more than you can say for most refactors. The early passes fold repeated instructions, zeroing loops, simple scans, and eligible linear loops, then turn pointer movement into fixed-offset operations and merge constant stores. Three later passes work on values. Symbolic execution tracks which cells hold exactly known values and deletes loops that provably never run. Loop unrolling replays a loop whose trip count is known and swaps it for the stores it would have made. Dead-store elimination does a backward liveness sweep and removes writes that no later read can observe. Jump targets get recalculated after each rewrite.
+
+Unrolling is deliberately small. The loop has to start from a known value, finish within 16 trips, and have a body of at most 64 instructions made of plain arithmetic, zeroing, and pointer moves that bring the pointer back where it started. Cells the optimizer can't see are tracked as a net change, so they still get the right update. Like window fusion, it emits a bounds check first when the loop could have underflowed or grown the tape. Dead-store elimination is just as cautious: when it can't tell which cell a write lands on, after a scan or in a loop that drifts the pointer, it treats every cell as live and deletes nothing.
 
 Linear-loop folding covers loops like `[->+<]` and some with other odd counter steps. The counter has to come back to the same pointer position, and the body has to be plain additive updates and moves. I/O, nested loops, even counter steps, and pointer excursions that don't write every visited cell all block the fold. That last rule exists to preserve underflow errors. A loop that visits cell -1 can fail even if it never changes that cell. An optimizer that hides that failure isn't helping, it's just scheduling the incident for 3 a.m.
 
@@ -390,7 +392,7 @@ Somebody has to be the control group. The default run uses the raw parsed instru
 
 ### Why does the optimizer leave some loops alone?
 
-It folds a loop only when it can prove the fold is safe. I/O, nested loops, even counter steps, and pointer excursions that don't write every visited cell all block it. That last one preserves underflow errors, because a loop that visits cell -1 can fail even if it never changes that cell. A loop that stays a loop is slower. A bug that disappears after optimization is worse.
+It folds a loop only when it can prove the fold is safe. I/O, nested loops, even counter steps, and pointer excursions that don't write every visited cell all block it. That last one preserves underflow errors, because a loop that visits cell -1 can fail even if it never changes that cell. Unrolling has its own limits too: past 16 trips or a 64-instruction body, the loop stays a loop. A loop that stays a loop is slower. A bug that disappears after optimization is worse.
 
 ### Why can't the debugger read my `.bfry` file?
 
