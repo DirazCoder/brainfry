@@ -3160,4 +3160,64 @@ mod tests {
         let ops = looped(&[Op::Scan { stride: 1 }], &[Op::Add(1)]);
         assert_eq!(eliminate_dead_stores(ops.clone()), ops);
     }
+
+    #[test]
+    fn bounds_checks_fail_on_either_edge_of_the_tape() {
+        let past_the_limit = Op::BoundsCheck {
+            min_offset: 0,
+            max_offset: TAPE_LIMIT as isize,
+        };
+        assert!(matches!(
+            ForwardState::new().step(past_the_limit),
+            StepOutcome::Errored
+        ));
+    }
+
+    #[test]
+    fn unrolling_skips_bodies_over_the_size_cap() {
+        let body = vec![Op::Add(1); UNROLL_MAX_BODY + 1];
+        let ops = looped(&[Op::Add(1)], &body);
+        assert_eq!(unroll_small_loops(ops.clone()), ops);
+    }
+
+    #[test]
+    fn dead_store_elimination_leaves_offset_ops_that_miss_the_tape_alone() {
+        let ops = vec![
+            Op::AddAt {
+                offset: -1,
+                delta: 1,
+            },
+            Op::ZeroAt { offset: -1 },
+            Op::SetAt {
+                offset: -1,
+                value: 1,
+            },
+        ];
+        assert_eq!(eliminate_dead_stores(ops.clone()), ops);
+    }
+
+    #[test]
+    fn dead_store_rounds_treat_a_mismatched_open_as_a_barrier() {
+        // The close claims index 1 as its opener, so the real open at
+        // index 0 finds someone else's entry on top of the stack.
+        let ops = [
+            Op::JumpIfZero { target: 1 },
+            Op::JumpIfNonZero { target: 0 },
+        ];
+        let open_of = BTreeMap::from([(1, 1)]);
+        let stability = BTreeMap::from([(1, true)]);
+        let mut estimate = BTreeMap::from([(0, LiveCells::dead()), (1, LiveCells::dead())]);
+        let mut dead = vec![false; 2];
+        dse_round(
+            &ops,
+            &open_of,
+            &stability,
+            &mut estimate,
+            &[Some(0), Some(0)],
+            &[1, 1],
+            &mut dead,
+            true,
+        );
+        assert_eq!(dead, [false, false]);
+    }
 }
