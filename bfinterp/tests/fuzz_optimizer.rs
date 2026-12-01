@@ -18,8 +18,8 @@
 //! `FUZZ_ITERS` to run longer locally (the seed is fixed, so a failure is
 //! reproducible from the printed program text).
 
-use bfc::parser;
 use bfc::optimize::optimize;
+use bfc::parser;
 use bfformat::Op;
 
 /// Deterministic xoshiro-style PRNG so a failure always reproduces.

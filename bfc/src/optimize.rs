@@ -783,8 +783,7 @@ impl ForwardState {
                     return StepOutcome::Errored;
                 }
                 let old = self.known.get(address);
-                self.known
-                    .set(address, old.map(|v| v.wrapping_add(delta)));
+                self.known.set(address, old.map(|v| v.wrapping_add(delta)));
                 self.tape_len = self.tape_len.max(address + 1);
                 StepOutcome::Continued
             }
@@ -993,9 +992,7 @@ fn unroll_small_loops(ops: Vec<Op>) -> Vec<Op> {
                         for (offset, cell) in final_cells {
                             let address = state.pointer + offset;
                             match cell {
-                                SimCell::Known(value) => {
-                                    state.known.set(address, Some(value))
-                                }
+                                SimCell::Known(value) => state.known.set(address, Some(value)),
                                 SimCell::Unknown => state.known.set(address, None),
                             }
                         }
@@ -1057,7 +1054,13 @@ fn try_unroll_loop(
         delta: u8,
     }
     let mut cells: BTreeMap<i128, Tracked> = BTreeMap::new();
-    cells.insert(0, Tracked { cell: SimCell::Known(entry), delta: 0 });
+    cells.insert(
+        0,
+        Tracked {
+            cell: SimCell::Known(entry),
+            delta: 0,
+        },
+    );
     let simulate = |cells: &mut BTreeMap<i128, Tracked>,
                     pointer: &mut i128,
                     min_off: &mut i128,
@@ -1118,7 +1121,13 @@ fn try_unroll_loop(
                     .known
                     .get(state.pointer + pointer)
                     .map_or(SimCell::Unknown, SimCell::Known);
-                cells.insert(pointer, Tracked { cell: initial, delta: 0 });
+                cells.insert(
+                    pointer,
+                    Tracked {
+                        cell: initial,
+                        delta: 0,
+                    },
+                );
             }
             simulate(&mut cells, &mut pointer, &mut min_off, &mut max_off, op);
         }
@@ -1142,7 +1151,11 @@ fn try_unroll_loop(
             max_offset: max_off as isize,
         });
     }
-    let tape_grew_to = if grew { Some(state.pointer + max_off) } else { None };
+    let tape_grew_to = if grew {
+        Some(state.pointer + max_off)
+    } else {
+        None
+    };
     let mut final_cells = Vec::with_capacity(cells.len());
     for (offset, tracked) in &cells {
         final_cells.push((*offset, tracked.cell));
@@ -1303,7 +1316,14 @@ fn eliminate_dead_stores(ops: Vec<Op>) -> Vec<Op> {
                 // is NOT guaranteed past the close (the loop may run zero
                 // times), so `allocated` resumes from its pre-loop value.
                 forward_frame(
-                    ops, close_of, stability, i + 1, close, pointer, allocated, pointer_at,
+                    ops,
+                    close_of,
+                    stability,
+                    i + 1,
+                    close,
+                    pointer,
+                    allocated,
+                    pointer_at,
                     len_lb,
                 );
                 // A stable loop's close bracket reads the entry cell, which
@@ -1556,8 +1576,7 @@ fn dead_stores_op(
     // A store to `addr` is deletable when the address is known, provably
     // allocated (growth effects preserved), and dead (no read before a full
     // overwrite on any path).
-    let deletable =
-        |addr: Option<i128>| matches!(addr, Some(a) if a >= 0 && a < len_lb[i] && !live.contains(a));
+    let deletable = |addr: Option<i128>| matches!(addr, Some(a) if a >= 0 && a < len_lb[i] && !live.contains(a));
     match op {
         Op::Add(_) | Op::Sub(_) => {
             if record && deletable(pointer) {

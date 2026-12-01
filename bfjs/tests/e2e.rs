@@ -360,25 +360,30 @@ fn big_programs_run_chunked_and_stay_byte_exact_under_node() {
         eprintln!("note: node not found — skipping execution test");
         return;
     }
-    // Alternating `>+` never folds, so this is a real 2202-op program:
-    // past the chunking threshold, so the file is emitted as small
-    // functions instead of one giant body — exactly the shape mandelbrot
-    // gets. It must still execute byte-exact.
+    // The shared optimizer simulates straight-line code from the all-zero
+    // start state, so `>+` repeated folds down to a couple of ops. Input
+    // reads are side effects it can't fold, so `,>` repeated stays a real
+    // 2200-op program: past the chunking threshold, so the file is emitted
+    // as small functions instead of one giant body — exactly the shape
+    // mandelbrot gets. It must still execute byte-exact.
     let dir = temp_dir("run-chunked");
-    let source = format!("{}{}{}", ">+".repeat(1100), "<".repeat(1100), "+.");
+    let input: Vec<u8> = (0..1100).map(|i| (i % 251 + 1) as u8).collect();
+    let source = format!("{}{}{}", ",>".repeat(1100), "<".repeat(1100), ".>.");
     let output_path = compile_program(&dir, &source);
     let js = fs::read_to_string(&output_path).expect("reading generated js");
     assert!(js.contains("function S"), "program should be chunked: {js}");
 
-    let (status, stdout, stderr) = run_node(&output_path, b"").expect("node run");
+    let (status, stdout, stderr) = run_node(&output_path, &input).expect("node run");
     assert_eq!(status.code(), Some(0));
-    assert_eq!(stdout, vec![1u8]);
+    assert_eq!(stdout, vec![input[0], input[1]]);
     assert_eq!(stderr, b"");
 
-    // Chunked straight runs, a folded big move, and a zero loop.
-    let source = format!("{}{}{}", ">+".repeat(1500), "<".repeat(1500), "[-].");
+    // Chunked straight runs, a folded big move, and a zero loop. The first
+    // input byte is nonzero, so `[-]` has real work to do.
+    let input: Vec<u8> = (0..1500).map(|i| (i % 251 + 1) as u8).collect();
+    let source = format!("{}{}{}", ",>".repeat(1500), "<".repeat(1500), "[-].");
     let output_path = compile_program(&dir, &source);
-    let (status, stdout, stderr) = run_node(&output_path, b"").expect("node run");
+    let (status, stdout, stderr) = run_node(&output_path, &input).expect("node run");
     assert_eq!(status.code(), Some(0));
     assert_eq!(stdout, vec![0u8]); // the cleared cell
     assert_eq!(stderr, b"");
