@@ -1024,17 +1024,68 @@ enum SimCell {
     Unknown,
 }
 
+/// What a successful unroll yields: replacement ops, the tape length the
+/// unroll grew to (if it did), and the final value of every touched cell.
+type Unrolled = (Vec<Op>, Option<i128>, Vec<(i128, SimCell)>);
+
+/// A simulated cell plus the net `Add`/`Sub` total applied to it since its
+/// last full overwrite.
+#[derive(Clone, Copy)]
+struct Tracked {
+    cell: SimCell,
+    delta: u8,
+}
+
+/// Applies one window op to the relative-frame simulation in
+/// `try_unroll_loop`. Callers filter the body with `is_window_op` first.
+fn simulate_window_op(
+    cells: &mut BTreeMap<i128, Tracked>,
+    pointer: &mut i128,
+    min_off: &mut i128,
+    max_off: &mut i128,
+    op: Op,
+) {
+    match op {
+        Op::Add(n) => {
+            let cell = cells.get_mut(pointer).unwrap();
+            cell.cell = match cell.cell {
+                SimCell::Known(v) => SimCell::Known(v.wrapping_add(n)),
+                SimCell::Unknown => SimCell::Unknown,
+            };
+            cell.delta = cell.delta.wrapping_add(n);
+        }
+        Op::Sub(n) => {
+            let cell = cells.get_mut(pointer).unwrap();
+            cell.cell = match cell.cell {
+                SimCell::Known(v) => SimCell::Known(v.wrapping_sub(n)),
+                SimCell::Unknown => SimCell::Unknown,
+            };
+            cell.delta = cell.delta.wrapping_sub(n);
+        }
+        Op::Zero => {
+            let cell = cells.get_mut(pointer).unwrap();
+            cell.cell = SimCell::Known(0);
+            cell.delta = 0;
+        }
+        Op::MoveRight(n) => {
+            *pointer += n as i128;
+            *max_off = (*max_off).max(*pointer);
+        }
+        Op::MoveLeft(n) => {
+            *pointer -= n as i128;
+            *min_off = (*min_off).min(*pointer);
+        }
+        _ => unreachable!("body filtered to window ops above"),
+    }
+}
+
 /// Simulates the loop `loop_ops[0] == JumpIfZero` … `JumpIfNonZero` with a
 /// known entry value and returns `(stores, grew_to, final_cells)`: the
 /// straight-line replacement, the tape index the original would have grown
 /// the allocation to (if any), and the final per-offset cell states for the
 /// caller's forward-state update. `state` is the caller's forward state,
 /// used for the pre-loop value of every cell the body touches.
-fn try_unroll_loop(
-    loop_ops: &[Op],
-    entry: u8,
-    state: &ForwardState,
-) -> Option<(Vec<Op>, Option<i128>, Vec<(i128, SimCell)>)> {
+fn try_unroll_loop(loop_ops: &[Op], entry: u8, state: &ForwardState) -> Option<Unrolled> {
     let body = &loop_ops[1..loop_ops.len() - 1];
     if body.is_empty() || body.len() > UNROLL_MAX_BODY {
         return None;
@@ -1048,11 +1099,6 @@ fn try_unroll_loop(
     // `Unknown` tracks a cell whose pre-loop value the caller does not know,
     // which only `Add`/`Sub` can touch between full overwrites — so its
     // accumulated `delta` alone is exact.
-    #[derive(Clone, Copy)]
-    struct Tracked {
-        cell: SimCell,
-        delta: u8,
-    }
     let mut cells: BTreeMap<i128, Tracked> = BTreeMap::new();
     cells.insert(
         0,
@@ -1061,45 +1107,6 @@ fn try_unroll_loop(
             delta: 0,
         },
     );
-    let simulate = |cells: &mut BTreeMap<i128, Tracked>,
-                    pointer: &mut i128,
-                    min_off: &mut i128,
-                    max_off: &mut i128,
-                    op: Op| {
-        match op {
-            Op::Add(n) => {
-                let cell = cells.get_mut(pointer).unwrap();
-                cell.cell = match cell.cell {
-                    SimCell::Known(v) => SimCell::Known(v.wrapping_add(n)),
-                    SimCell::Unknown => SimCell::Unknown,
-                };
-                cell.delta = cell.delta.wrapping_add(n);
-            }
-            Op::Sub(n) => {
-                let cell = cells.get_mut(pointer).unwrap();
-                cell.cell = match cell.cell {
-                    SimCell::Known(v) => SimCell::Known(v.wrapping_sub(n)),
-                    SimCell::Unknown => SimCell::Unknown,
-                };
-                cell.delta = cell.delta.wrapping_sub(n);
-            }
-            Op::Zero => {
-                let cell = cells.get_mut(pointer).unwrap();
-                cell.cell = SimCell::Known(0);
-                cell.delta = 0;
-            }
-            Op::MoveRight(n) => {
-                *pointer += n as i128;
-                *max_off = (*max_off).max(*pointer);
-            }
-            Op::MoveLeft(n) => {
-                *pointer -= n as i128;
-                *min_off = (*min_off).min(*pointer);
-            }
-            _ => unreachable!("body filtered to window ops above"),
-        }
-    };
-
     // Simulate iteration by iteration. An offset is seeded with the
     // caller's pre-loop knowledge the first time the body touches it, so
     // `SetAt` emission can tell a changed constant from an unchanged one.
@@ -1116,20 +1123,14 @@ fn try_unroll_loop(
         }
         let mut pointer = 0i128;
         for &op in body {
-            if !cells.contains_key(&pointer) {
-                let initial = state
+            cells.entry(pointer).or_insert_with(|| Tracked {
+                cell: state
                     .known
                     .get(state.pointer + pointer)
-                    .map_or(SimCell::Unknown, SimCell::Known);
-                cells.insert(
-                    pointer,
-                    Tracked {
-                        cell: initial,
-                        delta: 0,
-                    },
-                );
-            }
-            simulate(&mut cells, &mut pointer, &mut min_off, &mut max_off, op);
+                    .map_or(SimCell::Unknown, SimCell::Known),
+                delta: 0,
+            });
+            simulate_window_op(&mut cells, &mut pointer, &mut min_off, &mut max_off, op);
         }
         if pointer != 0 {
             // Net pointer movement per iteration: offsets would differ per
@@ -1291,6 +1292,7 @@ fn eliminate_dead_stores(ops: Vec<Op>) -> Vec<Op> {
     let mut pointer_at: Vec<Option<i128>> = vec![None; ops.len()];
     let mut len_lb: Vec<i128> = vec![INITIAL_TAPE_SIZE; ops.len()];
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_frame(
         ops: &[Op],
         close_of: &BTreeMap<usize, usize>,
@@ -1445,7 +1447,7 @@ fn dse_round(
     estimate: &mut BTreeMap<usize, LiveCells>,
     pointer_at: &[Option<i128>],
     len_lb: &[i128],
-    dead: &mut Vec<bool>,
+    dead: &mut [bool],
     record: bool,
 ) -> bool {
     let mut changed = false;
@@ -1568,7 +1570,7 @@ fn dead_stores_op(
     live: &mut LiveCells,
     pointer_at: &[Option<i128>],
     len_lb: &[i128],
-    dead: &mut Vec<bool>,
+    dead: &mut [bool],
     record: bool,
 ) {
     let pointer = pointer_at[i];
@@ -2603,5 +2605,559 @@ mod tests {
                 }
             ]
         );
+    }
+
+    fn looped(prefix: &[Op], body: &[Op]) -> Vec<Op> {
+        let mut ops = prefix.to_vec();
+        ops.push(Op::JumpIfZero { target: 0 });
+        ops.extend_from_slice(body);
+        ops.push(Op::JumpIfNonZero { target: 0 });
+        resolve_jumps(ops)
+    }
+
+    fn walk_and_decrement(moved: &[Op]) -> Vec<Op> {
+        let mut body = vec![Op::Sub(1), Op::MoveRight(1)];
+        body.extend_from_slice(moved);
+        body.push(Op::MoveLeft(1));
+        body
+    }
+
+    #[test]
+    fn symbolic_execution_tracks_plain_arithmetic_into_loop_entries() {
+        assert_eq!(
+            symbolic_execute(looped(&[Op::Add(3), Op::Sub(3)], &[Op::Add(1)])),
+            vec![Op::Add(3), Op::Sub(3)]
+        );
+        assert_eq!(
+            symbolic_execute(looped(&[Op::Add(5), Op::Zero], &[Op::Add(1)])),
+            vec![Op::Add(5), Op::Zero]
+        );
+        let entered = looped(&[Op::Add(3), Op::Sub(1)], &[Op::Sub(1)]);
+        assert_eq!(symbolic_execute(entered.clone()), entered);
+    }
+
+    #[test]
+    fn value_passes_leave_malformed_brackets_alone() {
+        let dangling = vec![Op::JumpIfZero { target: 0 }, Op::Add(1)];
+        let past_the_end = vec![Op::JumpIfZero { target: 9 }, Op::Add(1)];
+        for ops in [dangling, past_the_end] {
+            assert_eq!(symbolic_execute(ops.clone()), ops);
+            assert_eq!(unroll_small_loops(ops.clone()), ops);
+        }
+    }
+
+    #[test]
+    fn value_passes_stop_tracking_after_an_op_that_must_fail() {
+        let beyond = TAPE_LIMIT as u32;
+        let failing = [
+            Op::MoveRight(beyond),
+            Op::AddAt {
+                offset: -1,
+                delta: 1,
+            },
+            Op::ZeroAt { offset: -1 },
+            Op::SetAt {
+                offset: -1,
+                value: 1,
+            },
+        ];
+        // If tracking carried on, the entry cell would look like a known 0
+        // and the loop after the failing op would be deleted.
+        for op in failing {
+            let ops = looped(&[op], &[Op::Add(1)]);
+            assert_eq!(symbolic_execute(ops.clone()), ops);
+            assert_eq!(unroll_small_loops(ops.clone()), ops);
+        }
+        let unknown_source = vec![
+            Op::Input,
+            Op::MulAdd {
+                offset: -1,
+                factor: 1,
+            },
+            Op::Add(1),
+        ];
+        assert_eq!(symbolic_execute(unknown_source.clone()), unknown_source);
+    }
+
+    #[test]
+    #[should_panic(expected = "jump ops are dispatched by the passes, not stepped")]
+    fn stepping_a_jump_is_a_caller_bug() {
+        ForwardState::new().step(Op::JumpIfZero { target: 0 });
+    }
+
+    #[test]
+    #[should_panic(expected = "body filtered to window ops above")]
+    fn simulating_a_non_window_op_is_a_caller_bug() {
+        let mut cells = BTreeMap::new();
+        simulate_window_op(&mut cells, &mut 0, &mut 0, &mut 0, Op::Output);
+    }
+
+    #[test]
+    fn unrolling_deletes_a_loop_that_is_never_entered() {
+        assert!(unroll_small_loops(looped(&[], &[Op::Add(1)])).is_empty());
+    }
+
+    #[test]
+    fn unrolling_turns_a_known_trip_count_into_stores() {
+        let ops = looped(&[Op::Add(3)], &walk_and_decrement(&[Op::Add(2)]));
+        assert_eq!(
+            unroll_small_loops(ops),
+            vec![
+                Op::Add(3),
+                Op::SetAt {
+                    offset: 0,
+                    value: 0
+                },
+                Op::SetAt {
+                    offset: 1,
+                    value: 6
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unrolling_remembers_the_cells_it_just_wrote() {
+        // The second loop is dead only if the first unroll left cell 0
+        // known to be 0 in the caller's state.
+        let mut ops = looped(&[Op::Add(3)], &walk_and_decrement(&[Op::Add(2)]));
+        ops.extend([
+            Op::JumpIfZero { target: 0 },
+            Op::Add(1),
+            Op::JumpIfNonZero { target: 0 },
+        ]);
+        let unrolled = unroll_small_loops(resolve_jumps(ops));
+        assert_eq!(unrolled.len(), 3);
+        assert!(!unrolled.contains(&Op::JumpIfZero { target: 0 }));
+    }
+
+    #[test]
+    fn unrolling_accumulates_a_delta_on_cells_it_cannot_see() {
+        let unknown_next_cell = [Op::Add(2), Op::MoveRight(1), Op::Input, Op::MoveLeft(1)];
+        let with_prefix = |tail: &[Op]| {
+            let mut ops = unknown_next_cell.to_vec();
+            ops.extend_from_slice(tail);
+            ops
+        };
+
+        let net_four = looped(
+            &unknown_next_cell,
+            &walk_and_decrement(&[Op::Add(3), Op::Sub(1)]),
+        );
+        assert_eq!(
+            unroll_small_loops(net_four),
+            with_prefix(&[
+                Op::SetAt {
+                    offset: 0,
+                    value: 0
+                },
+                Op::AddAt {
+                    offset: 1,
+                    delta: 4
+                },
+            ])
+        );
+
+        let net_zero = looped(
+            &unknown_next_cell,
+            &walk_and_decrement(&[Op::Add(1), Op::Sub(1)]),
+        );
+        assert_eq!(
+            unroll_small_loops(net_zero),
+            with_prefix(&[Op::SetAt {
+                offset: 0,
+                value: 0
+            }])
+        );
+
+        let overwritten = looped(
+            &unknown_next_cell,
+            &walk_and_decrement(&[Op::Add(7), Op::Zero]),
+        );
+        assert_eq!(
+            unroll_small_loops(overwritten),
+            with_prefix(&[
+                Op::SetAt {
+                    offset: 0,
+                    value: 0
+                },
+                Op::SetAt {
+                    offset: 1,
+                    value: 0
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn unrolling_skips_stores_for_cells_that_end_unchanged() {
+        let ops = looped(&[Op::Add(2)], &walk_and_decrement(&[Op::Zero]));
+        assert_eq!(
+            unroll_small_loops(ops),
+            vec![
+                Op::Add(2),
+                Op::SetAt {
+                    offset: 0,
+                    value: 0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unrolling_keeps_tape_growth_observable() {
+        let at_the_edge = [Op::MoveRight(INITIAL_TAPE_SIZE as u32 - 1), Op::Add(1)];
+        let grow_by_one = walk_and_decrement(&[Op::Add(1)]);
+        let mut ops = looped(&at_the_edge, &grow_by_one);
+        ops.extend([Op::Add(1)]);
+        ops.extend([Op::JumpIfZero { target: 0 }]);
+        ops.extend_from_slice(&grow_by_one);
+        ops.extend([Op::JumpIfNonZero { target: 0 }]);
+        let unrolled = unroll_small_loops(resolve_jumps(ops));
+
+        let mut expected = at_the_edge.to_vec();
+        expected.extend([
+            Op::BoundsCheck {
+                min_offset: 0,
+                max_offset: 1,
+            },
+            Op::SetAt {
+                offset: 0,
+                value: 0,
+            },
+            Op::SetAt {
+                offset: 1,
+                value: 1,
+            },
+            Op::Add(1),
+            // The first unroll already grew the tape and set the next cell
+            // to 1, so the second needs no check and counts on from there.
+            Op::SetAt {
+                offset: 0,
+                value: 0,
+            },
+            Op::SetAt {
+                offset: 1,
+                value: 2,
+            },
+        ]);
+        assert_eq!(unrolled, expected);
+    }
+
+    #[test]
+    fn unrolling_keeps_an_underflow_observable() {
+        let prefix = [Op::MoveRight(1), Op::Add(1)];
+        let body = [Op::Sub(1), Op::MoveLeft(1), Op::Add(1), Op::MoveRight(1)];
+        let mut expected = prefix.to_vec();
+        expected.extend([
+            Op::BoundsCheck {
+                min_offset: -1,
+                max_offset: 0,
+            },
+            Op::SetAt {
+                offset: -1,
+                value: 1,
+            },
+            Op::SetAt {
+                offset: 0,
+                value: 0,
+            },
+        ]);
+        assert_eq!(unroll_small_loops(looped(&prefix, &body)), expected);
+    }
+
+    #[test]
+    fn dead_store_elimination_ignores_unbalanced_brackets() {
+        let stray_close = vec![Op::JumpIfNonZero { target: 0 }, Op::Add(1)];
+        let stray_open = vec![Op::Add(1), Op::JumpIfZero { target: 1 }];
+        assert_eq!(eliminate_dead_stores(stray_close.clone()), stray_close);
+        assert_eq!(eliminate_dead_stores(stray_open.clone()), stray_open);
+    }
+
+    #[test]
+    fn dead_store_elimination_deletes_overwritten_plain_stores() {
+        assert_eq!(
+            eliminate_dead_stores(vec![Op::Add(1), Op::Zero, Op::Zero, Op::Output]),
+            vec![Op::Zero, Op::Output]
+        );
+        assert_eq!(
+            eliminate_dead_stores(vec![Op::Sub(1), Op::Zero, Op::Output]),
+            vec![Op::Zero, Op::Output]
+        );
+        for store in [Op::Add(1), Op::Sub(1)] {
+            let read_by_output = vec![store, Op::Output];
+            assert_eq!(
+                eliminate_dead_stores(read_by_output.clone()),
+                read_by_output
+            );
+        }
+    }
+
+    #[test]
+    fn dead_store_elimination_keeps_stores_at_unknown_addresses() {
+        let beyond_the_tape = vec![Op::MoveRight(TAPE_LIMIT as u32), Op::Add(1), Op::Zero];
+        let after_a_scan = vec![Op::Scan { stride: 1 }, Op::Sub(1), Op::Zero];
+        for ops in [beyond_the_tape, after_a_scan] {
+            assert_eq!(eliminate_dead_stores(ops.clone()), ops);
+        }
+    }
+
+    #[test]
+    fn dead_store_rounds_treat_unpaired_brackets_as_barriers() {
+        let stray_close = [Op::JumpIfNonZero { target: 0 }];
+        let mut dead = vec![false];
+        let changed = dse_round(
+            &stray_close,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &[Some(0)],
+            &[1],
+            &mut dead,
+            true,
+        );
+        assert!(!changed);
+        assert_eq!(dead, [false]);
+
+        let stray_open = [Op::JumpIfZero { target: 0 }];
+        let mut estimate = BTreeMap::from([(0, LiveCells::dead())]);
+        let mut dead = vec![false];
+        let changed = dse_round(
+            &stray_open,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut estimate,
+            &[Some(0)],
+            &[1],
+            &mut dead,
+            true,
+        );
+        assert!(changed);
+        assert!(estimate[&0] == LiveCells::all_live());
+        assert_eq!(dead, [false]);
+    }
+
+    fn continued(outcome: StepOutcome) -> bool {
+        matches!(outcome, StepOutcome::Continued)
+    }
+
+    #[test]
+    fn stepping_reports_failures_and_dynamic_ops() {
+        assert!(matches!(
+            ForwardState::new().step(Op::MoveLeft(1)),
+            StepOutcome::Errored
+        ));
+        assert!(matches!(
+            ForwardState::new().step(Op::BoundsCheck {
+                min_offset: -1,
+                max_offset: 0
+            }),
+            StepOutcome::Errored
+        ));
+        assert!(matches!(
+            ForwardState::new().step(Op::Scan { stride: 1 }),
+            StepOutcome::Dynamic
+        ));
+    }
+
+    #[test]
+    fn stepping_mul_add_follows_what_is_known_about_the_source() {
+        let mut unknown_source = ForwardState::new();
+        unknown_source.known.set(0, None);
+        assert!(continued(unknown_source.step(Op::MulAdd {
+            offset: 1,
+            factor: 2
+        })));
+        assert_eq!(unknown_source.known.get(1), None);
+        assert!(matches!(
+            unknown_source.step(Op::MulAdd {
+                offset: -1,
+                factor: 2
+            }),
+            StepOutcome::Errored
+        ));
+
+        // A zero source never touches the target, so even an impossible
+        // target address is harmless.
+        let mut zero_source = ForwardState::new();
+        assert!(continued(zero_source.step(Op::MulAdd {
+            offset: -1,
+            factor: 2
+        })));
+
+        let mut nonzero_source = ForwardState::new();
+        nonzero_source.step(Op::Add(3));
+        assert!(matches!(
+            nonzero_source.step(Op::MulAdd {
+                offset: -1,
+                factor: 2
+            }),
+            StepOutcome::Errored
+        ));
+        assert!(continued(nonzero_source.step(Op::MulAdd {
+            offset: 2,
+            factor: 5
+        })));
+        assert_eq!(nonzero_source.known.get(2), Some(15));
+    }
+
+    #[test]
+    fn value_passes_rebase_after_scans_and_unknown_entries() {
+        let after_scan = vec![Op::Scan { stride: 1 }, Op::Add(1)];
+        let unknown_entry = looped(&[Op::Input], &[Op::Sub(1)]);
+        for ops in [after_scan, unknown_entry] {
+            assert_eq!(symbolic_execute(ops.clone()), ops);
+            assert_eq!(unroll_small_loops(ops.clone()), ops);
+        }
+    }
+
+    #[test]
+    fn unrolling_gives_up_on_loops_it_cannot_replay_exactly() {
+        let empty_body = looped(&[Op::Add(1)], &[]);
+        let io_in_body = looped(&[Op::Add(1)], &[Op::Sub(1), Op::Output]);
+        let too_many_trips = looped(&[Op::Add(100)], &[Op::Sub(1)]);
+        let drifting = looped(&[Op::Add(1)], &[Op::Sub(1), Op::MoveRight(1)]);
+        for ops in [empty_body, io_in_body, too_many_trips, drifting] {
+            assert_eq!(unroll_small_loops(ops.clone()), ops);
+        }
+    }
+
+    #[test]
+    fn dead_store_elimination_tracks_offset_stores() {
+        assert_eq!(
+            eliminate_dead_stores(vec![
+                Op::AddAt {
+                    offset: 1,
+                    delta: 1
+                },
+                Op::SetAt {
+                    offset: 1,
+                    value: 9
+                },
+                Op::ZeroAt { offset: 1 },
+                Op::MoveRight(1),
+                Op::Output,
+            ]),
+            vec![Op::ZeroAt { offset: 1 }, Op::MoveRight(1), Op::Output]
+        );
+        for store in [
+            Op::AddAt {
+                offset: 1,
+                delta: 1,
+            },
+            Op::SetAt {
+                offset: 1,
+                value: 4,
+            },
+            Op::ZeroAt { offset: 1 },
+        ] {
+            let read_later = vec![store, Op::MoveRight(1), Op::Output];
+            assert_eq!(eliminate_dead_stores(read_later.clone()), read_later);
+        }
+    }
+
+    #[test]
+    fn dead_store_elimination_deletes_a_mul_add_into_a_dead_target() {
+        let target_read = vec![
+            Op::MulAdd {
+                offset: 1,
+                factor: 2,
+            },
+            Op::MoveRight(1),
+            Op::Output,
+        ];
+        assert_eq!(eliminate_dead_stores(target_read.clone()), target_read);
+        assert_eq!(
+            eliminate_dead_stores(vec![
+                Op::MulAdd {
+                    offset: 1,
+                    factor: 2
+                },
+                Op::Output
+            ]),
+            vec![Op::Output]
+        );
+    }
+
+    #[test]
+    fn dead_store_elimination_is_blind_without_a_known_pointer() {
+        let ops = vec![
+            Op::Scan { stride: 1 },
+            Op::AddAt {
+                offset: 1,
+                delta: 1,
+            },
+            Op::ZeroAt { offset: 1 },
+            Op::SetAt {
+                offset: 1,
+                value: 1,
+            },
+            Op::MulAdd {
+                offset: 1,
+                factor: 1,
+            },
+            Op::Input,
+            Op::Output,
+        ];
+        assert_eq!(eliminate_dead_stores(ops.clone()), ops);
+    }
+
+    #[test]
+    fn dead_store_elimination_follows_pointer_moves() {
+        let ops = vec![
+            Op::MoveRight(2),
+            Op::MoveLeft(1),
+            Op::SetAt {
+                offset: 0,
+                value: 1,
+            },
+            Op::SetAt {
+                offset: 0,
+                value: 2,
+            },
+            Op::Output,
+        ];
+        let mut expected = ops.clone();
+        expected.remove(2);
+        assert_eq!(eliminate_dead_stores(ops), expected);
+
+        let underflow = vec![Op::MoveLeft(1), Op::Add(1), Op::Zero];
+        assert_eq!(eliminate_dead_stores(underflow.clone()), underflow);
+    }
+
+    #[test]
+    fn dead_store_elimination_treats_drifting_loops_as_barriers() {
+        let mut ops = looped(&[Op::Add(1)], &[Op::Add(1), Op::MoveRight(1)]);
+        ops.push(Op::Output);
+        assert_eq!(eliminate_dead_stores(ops.clone()), ops);
+    }
+
+    #[test]
+    fn dead_store_elimination_deletes_an_overwritten_zero_at() {
+        assert_eq!(
+            eliminate_dead_stores(vec![
+                Op::ZeroAt { offset: 1 },
+                Op::SetAt {
+                    offset: 1,
+                    value: 1
+                },
+                Op::MoveRight(1),
+                Op::Output,
+            ]),
+            vec![
+                Op::SetAt {
+                    offset: 1,
+                    value: 1
+                },
+                Op::MoveRight(1),
+                Op::Output,
+            ]
+        );
+    }
+
+    #[test]
+    fn dead_store_elimination_keeps_loops_entered_from_an_unknown_pointer() {
+        let ops = looped(&[Op::Scan { stride: 1 }], &[Op::Add(1)]);
+        assert_eq!(eliminate_dead_stores(ops.clone()), ops);
     }
 }

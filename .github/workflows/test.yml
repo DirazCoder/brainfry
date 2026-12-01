@@ -60,20 +60,28 @@ jobs:
         uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ~/.cargo/bin/cargo-llvm-cov*
-          key: cargo-llvm-cov-${{ matrix.os }}-${{ runner.arch }}-0.9.2
+          key: cargo-llvm-cov-${{ matrix.os }}-${{ runner.arch }}-0.9.2-v2
 
       - name: install cargo-llvm-cov
         id: install-llvm-cov
-        if: always() && steps.cargo-llvm-cov-cache.outputs.cache-hit != 'true'
+        if: always()
         shell: bash
-        run: cargo install cargo-llvm-cov --locked --version 0.9.2
+        run: |
+          # A cache hit is not proof the binary is usable (the Windows ARM
+          # job restored one that cargo could not find), so ask cargo.
+          if cargo llvm-cov --version >/dev/null 2>&1; then
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          else
+            cargo install cargo-llvm-cov --locked --version 0.9.2
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: save cargo-llvm-cov cache
-        if: always() && steps.install-llvm-cov.outcome == 'success' && steps.cargo-llvm-cov-cache.outputs.cache-hit != 'true'
+        if: always() && steps.install-llvm-cov.outputs.installed == 'true' && steps.cargo-llvm-cov-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ~/.cargo/bin/cargo-llvm-cov*
-          key: cargo-llvm-cov-${{ matrix.os }}-${{ runner.arch }}-0.9.2
+          key: cargo-llvm-cov-${{ matrix.os }}-${{ runner.arch }}-0.9.2-v2
 
       - name: install nightly coverage toolchain
         if: always()
